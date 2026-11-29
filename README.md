@@ -2,10 +2,11 @@
 
 [![Discord](https://img.shields.io/discord/937309618743427113.svg?color=738ad6&label=Join%20the%20Discord%20server&logo=discord&logoColor=ffffff)](https://discord.gg/dN3WCZkSRV)
 
-**MultiPaper is in public beta.** Most features work for most players most of
-the time, however things can occasionally break.
+**The Minecraft Java Edition 26.3 port is an RC5 development build.** Use a
+disposable world for evaluation. The port still tracks open chest persistence
+and cross-backend inventory issues.
 
-1.20.1 [Purpur](https://github.com/PurpurMC/Purpur) fork that enables a server admin
+26.3 [Purpur](https://github.com/PurpurMC/Purpur) fork that enables a server admin
 to scale a single world across multiple servers. Multiple MultiPaper servers run
 the same world and use a MultiPaper-Master to coordinate with each other and
 store server data. While the MultiPaper-Master is usually run as a standalone
@@ -13,7 +14,7 @@ server, it can also be run as a BungeeCord or Velocity plugin, which has some be
 including being able to send players to the least busy server when they
 join.
 
-MultiPaper 2.0:
+MultiPaper architecture:
 
 - Works like a CDN
     - Each server caches chunks that are needed by the players it's serving
@@ -91,8 +92,9 @@ simulation range on your server, it's shown as white. Chunks not loaded on your
 server are shown as grey.
 
 ## Setting up MultiPaper
-  * Download MultiPaper and MultiPaper-Master from
-    [multipaper.io](https://multipaper.io/download.html)
+  * Build the 26.3 server and MultiPaper-Master together from the same checkout
+    using the [build instructions](#building). Use the matching pair on every
+    node. The Master 3.0 protocol requires the corresponding 26.3 backends.
   * Place your worlds inside the directory being used for MultiPaper-Master
   * Start the MultiPaper-Master by either:
     * Standalone: `java -jar multipaper-master.jar <port> [optionalProxyPort]`
@@ -100,10 +102,10 @@ server are shown as grey.
     * Velocity plugin: Set the port in `plugins/multipaper-velocity/config.toml`
   * In each MultiPaper server:
     * Run the server once the generate the config file `multipaper.yml`
-    * Put the name of the server used in the BungeeCord or Velocity config into `bungeecordName`
+    * Put the name of the server used in the BungeeCord or Velocity config into `master-connection.my-name`
       * If you're not using BungeeCord or Velocity, just make it some unique identifier
       * eg. `survival1`
-    * Put the address and port of the MultiPaper-Master in `multipaperMasterAddress`
+    * Put the address and port of the MultiPaper-Master in `master-connection.master-address`
       * eg. `localhost:35353`
 
 ### Command line options
@@ -113,14 +115,14 @@ spigot.yml, paper.yml, and multipaper.yml to be overridden for easier
 scalability. For example:
 
 ```bash
-java
-  -DbungeecordName=server1
-  -DmultipaperMasterAddress=127.0.0.1:35353
-  -Dproperties.view-distance=16
-  -Dpaper.global.proxies.proxy-protocol=true
-  -Dspigot.world-settings.default.entity-tracking-range.players=128
-  -Dmultipaper.sync-settings.files.files-to-sync-on-startup="myconfigfile.yml;plugins/MyPlugin.jar"
-  -jar multipaper.jar
+java \
+  -Dmultipaper.master-connection.my-name=server1 \
+  -Dmultipaper.master-connection.master-address=127.0.0.1:35353 \
+  -Dproperties.view-distance=16 \
+  -Dpaper.global.proxies.proxy-protocol=true \
+  -Dspigot.world-settings.default.entity-tracking-range.players=128 \
+  -Dmultipaper.sync-settings.files.files-to-sync-on-startup="myconfigfile.yml;plugins/MyPlugin.jar" \
+  -jar multipaper-paperclip-26.3-RC5.jar nogui
 ```
 
 ## The built-in proxy
@@ -166,54 +168,40 @@ Some other things to look out for:
 
 ### Using the MultiPaper API as a dependency
 
-[![Clojars Project](https://img.shields.io/clojars/v/com.github.puregero/multipaper-api.svg)](https://clojars.org/com.github.puregero/multipaper-api)
-
 If you want your plugin to still support regular Spigot and Paper servers, we
 recommend using [MultiLib](https://github.com/MultiPaper/MultiLib) instead.
 
-Add the following into your build.gradle:
+After applying the patches, run `./gradlew :multipaper-api:publishToMavenLocal`
+to install the 26.3 API locally. In a plugin's Gradle build:
 
-```
+```groovy
 repositories {
-  maven {
-    url "https://repo.clojars.org/"
-  }
+  mavenLocal()
 }
 
 dependencies {
-  compile "com.github.puregero:multipaper-api:1.20.1-R0.1-SNAPSHOT"
+  compileOnly "puregero.multipaper:multipaper-api:26.3-RC5"
 }
-```
-
-Or in your pom.xml:
-
-```
-<repositories>
-    <repository>
-        <id>clojars</id>
-        <url>https://repo.clojars.org/</url>
-    </repository>
-</repositories>
-<dependencies>
-    <dependency>
-        <groupId>com.github.puregero</groupId>
-        <artifactId>multipaper-api</artifactId>
-        <version>1.20.1-R0.1-SNAPSHOT</version>
-    </dependency>
-</dependencies>
 ```
 
 ## Building
 Requirements:
 - You need `git` installed, with a configured user name and email. 
    On windows you need to run from git bash.
-- You need `jdk` 17+ installed to compile (and `jre` 17+ to run)
+- Use JDK 25 to build and run the 26.3 binaries. The wrapper uses Gradle 9.8.0.
 
-Build instructions:
-1. Patch paper with: `./gradlew applyPatches`
-2. Build the multipaper jars with: `./gradlew shadowjar createReobfPaperclipJar`
-3. Get the multipaper jar from `build/libs`
-4. Get the multipaper-master jar from `MultiPaper-Master/build/libs`
+```bash
+./gradlew applyAllPatches
+./gradlew test
+./gradlew :multipaper-server:createPaperclipJar :multipaper-master:shadowJar
+```
+
+The server JAR is in `multipaper-server/build/libs` and the Master JAR is in
+`MultiPaper-Master/build/libs`. The active patches live under
+`multipaper-api` and `multipaper-server`.
+
+The 26.3 sources are based on BrickedBrickk's RC5 port at
+[`bb79944`](https://github.com/BrickedBrickk/MultiPaper/tree/bb799447c42ebe37f7e5c96c0f1726c42ec552df).
 
 ## Publishing to maven local
 Publish to your local maven repository with: `./gradlew publishToMavenLocal`

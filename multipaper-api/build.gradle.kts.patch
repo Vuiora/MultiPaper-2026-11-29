@@ -1,0 +1,57 @@
+--- a/purpur-api/build.gradle.kts
++++ b/purpur-api/build.gradle.kts
+@@ -20,9 +_,11 @@
+ paperCheckstyle {
+     customJavadocTags = projectCustomJavadocTags
+     directoriesToSkipFile = layout.projectDirectory.file("../paper-api/.checkstyle/ignored_directories.txt")
++    typeUseAnnotationsFile = layout.projectDirectory.file("../.checkstyle/type_use_annotations.txt")
+ }
+ 
+ tasks.named<io.papermc.paperweight.checkstyle.tasks.MergeCheckstyleConfigs>("mergeCheckstyleConfigs") {
++    baseConfigFile.set(layout.projectDirectory.file("../.checkstyle/checkstyle_base.xml"))
+     overrideConfigFile.set(layout.projectDirectory.file("../paper-api/.checkstyle/checkstyle.xml"))
+ }
+ 
+@@ -107,7 +_,7 @@
+     testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.0.3")
+ 
+     // checkstyle
+-    checkstyle(project(":purpur-checkstyle"))
++    checkstyle(project(":paper-checkstyle"))
+ }
+ 
+ val generatedDir: java.nio.file.Path = rootProject.layout.projectDirectory.dir("paper-api/src/generated/java").asFile.toPath() // Purpur
+@@ -121,17 +_,21 @@
+         java {
+             srcDir(generatedDir)
+             srcDir(file("../paper-api/src/main/java"))
++            srcDir(file("../purpur-api/src/main/java"))
+         }
+         resources {
+             srcDir(file("../paper-api/src/main/resources"))
++            srcDir(file("../purpur-api/src/main/resources"))
+         }
+     }
+     test {
+         java {
+             srcDir(file("../paper-api/src/test/java"))
++            srcDir(file("../purpur-api/src/test/java"))
+         }
+         resources {
+             srcDir(file("../paper-api/src/test/resources"))
++            srcDir(file("../purpur-api/src/test/resources"))
+         }
+     }
+ }
+@@ -204,6 +_,11 @@
+             "Automatic-Module-Name" to "org.bukkit"
+         )
+     }
++}
++
++// MultiPaper - both source roots provide org/bukkit/package-info.java; the copies are identical
++tasks.named<Jar>("sourcesJar") {
++    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+ }
+ 
+ abstract class Services {

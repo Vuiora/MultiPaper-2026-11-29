@@ -1,0 +1,41 @@
+--- a/src/main/java/org/bukkit/craftbukkit/command/CraftCommandMap.java
++++ b/src/main/java/org/bukkit/craftbukkit/command/CraftCommandMap.java
+@@ -4,12 +_,38 @@
+ import org.bukkit.Server;
+ import org.bukkit.command.Command;
+ import org.bukkit.command.SimpleCommandMap;
++import puregero.multipaper.commands.MPDebugCommand;
++import puregero.multipaper.commands.MPMapCommand;
++import puregero.multipaper.commands.EntitiesMapCommand;
++import puregero.multipaper.commands.SListCommand;
++import puregero.multipaper.commands.ServersCommand;
+ 
+ public class CraftCommandMap extends SimpleCommandMap {
+ 
+     public CraftCommandMap(Server server) {
+         super(server, io.papermc.paper.command.brigadier.bukkit.BukkitBrigForwardingMap.INSTANCE);
+     }
++
++    // MultiPaper start
++    @Override
++    public void clearCommands() {
++        super.clearCommands();
++
++        setDefaultCommands();
++    }
++
++    public void registerMultiPaperCommands() {
++        setDefaultCommands();
++    }
++
++    private void setDefaultCommands() {
++        register("multipaper", new MPDebugCommand("mpdebug"));
++        register("multipaper", new ServersCommand("servers"));
++        register("multipaper", new MPMapCommand("mpmap"));
++        register("multipaper", new SListCommand("slist"));
++        register("multipaper", new EntitiesMapCommand("entitiesmap"));
++    }
++    // MultiPaper end
+ 
+     public Map<String, Command> getKnownCommands() {
+         return this.knownCommands;

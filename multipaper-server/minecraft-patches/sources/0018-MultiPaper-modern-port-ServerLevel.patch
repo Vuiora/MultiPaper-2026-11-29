@@ -1,0 +1,101 @@
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -206,8 +206,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     private final SleepStatus sleepStatus;
+     private int emptyTime;
+     private final PortalForcer portalForcer;
+-    private final LevelTicks<Block> blockTicks = new LevelTicks<>(this::isPositionTickingWithEntitiesLoaded);
+-    private final LevelTicks<Fluid> fluidTicks = new LevelTicks<>(this::isPositionTickingWithEntitiesLoaded);
++    private final LevelTicks<Block> blockTicks = new LevelTicks<>(this, this::isPositionTickingWithEntitiesLoaded); // MultiPaper - add level
++    private final LevelTicks<Fluid> fluidTicks = new LevelTicks<>(this, this::isPositionTickingWithEntitiesLoaded); // MultiPaper - add level
+     private final PathTypeCache pathTypesByPosCache = new PathTypeCache();
+     private final Set<Mob> navigatingMobs = new ObjectOpenHashSet<>();
+     private volatile boolean isUpdatingNavigations;
+@@ -215,6 +215,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     private final ObjectLinkedOpenHashSet<BlockEventData> blockEvents = new ObjectLinkedOpenHashSet<>();
+     private final List<BlockEventData> blockEventsToReschedule = new ArrayList<>(64);
+     private boolean handlingTick;
++    public final puregero.multipaper.MultiPaperInactiveTracker inactiveTracker = new puregero.multipaper.MultiPaperInactiveTracker(this); // MultiPaper
+     private final List<CustomSpawner> customSpawners;
+     private @Nullable EnderDragonFight dragonFight;
+     private final Int2ObjectMap<EnderDragonPart> dragonParts = new Int2ObjectOpenHashMap<>();
+@@ -632,8 +633,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     ) {
+         // CraftBukkit start
+         final io.papermc.paper.world.saveddata.PaperLevelOverrides levelData = loadedWorldData.levelOverrides();
++        // MultiPaper start - all backends must share one uuid per world, otherwise cross-server packets cannot be routed
++        final java.util.UUID worldUuid = puregero.multipaper.MultiPaper.getWorldUid(loadedWorldData.bukkitName());
++        // MultiPaper end - all backends must share one uuid per world
+         savedDataStorage.set(io.papermc.paper.world.saveddata.PaperLevelOverrides.TYPE, levelData);
+-        savedDataStorage.set(io.papermc.paper.world.saveddata.PaperWorldMetadata.TYPE, new io.papermc.paper.world.saveddata.PaperWorldMetadata(loadedWorldData.uuid()));
++        savedDataStorage.set(io.papermc.paper.world.saveddata.PaperWorldMetadata.TYPE, new io.papermc.paper.world.saveddata.PaperWorldMetadata(worldUuid));
+         savedDataStorage.set(io.papermc.paper.world.saveddata.PaperWorldPDC.TYPE, loadedWorldData.pdc() == null ? io.papermc.paper.world.saveddata.PaperWorldPDC.TYPE.constructor().get() : loadedWorldData.pdc());
+         final GameRules gameRules = new GameRules(server.getWorldData().enabledFeatures(), savedDataStorage.computeIfAbsent(net.minecraft.world.level.gamerules.GameRuleMap.TYPE));
+         this.gameRules = gameRules;
+@@ -642,7 +646,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         this.weatherData.setLevel(this);
+         this.typeKey = typeKey;
+         this.bukkitName = loadedWorldData.bukkitName();
+-        this.uuid = loadedWorldData.uuid();
++        this.uuid = worldUuid;
+         this.levelLoadListener = new net.minecraft.server.level.progress.LoggingLevelLoadListener(false, this);
+         this.worldGenSettings = worldGenSettings;
+         this.scheduledEvents = savedDataStorage.computeIfAbsent(net.minecraft.world.level.timers.TimerQueue.TYPE);
+@@ -912,2 +916,3 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                     entity -> {
++                        if (!puregero.multipaper.MultiPaperEntitiesHandler.tickEntity(entity)) return; // MultiPaper - tick only on the chunk owner
+                         if (!entity.isRemoved()) {
+@@ -1538,6 +1543,22 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         }
+     }
+ 
++    // MultiPaper start - run neighbour updates later if we're handling block changes
++    @Override
++    public void updateNeighborsAt(final BlockPos pos, final Block sourceBlock, final @Nullable Orientation orientation) {
++        if (captureBlockStates) { return; } // Paper - Cancel all physics during placement
++        if (puregero.multipaper.MultiPaperChunkHandler.blockUpdateChunk != null) {
++            // MultiPaper start - run neighbour updates later if we're handling block changes
++            final BlockPos finalPos = pos;
++            final Block finalSourceBlock = sourceBlock;
++            io.papermc.paper.util.MCUtil.ensureMain(() -> this.neighborUpdater.updateNeighborsAtExceptFromFacing(finalPos, finalSourceBlock, null, orientation));
++            // MultiPaper end - run neighbour updates later if we're handling block changes
++        } else {
++            this.neighborUpdater.updateNeighborsAtExceptFromFacing(pos, sourceBlock, null, orientation);
++        }
++    }
++    // MultiPaper end - run neighbour updates later if we're handling block changes
++
+     @Override
+     public boolean mayInteract(final Entity entity, final BlockPos pos) {
+         return !(entity instanceof Player player && (this.server.isUnderSpawnProtection(this, pos, player) || !this.getWorldBorder().isWithinBounds(pos)));
+@@ -1733,7 +1754,9 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             }
+             // CraftBukkit end
+ 
+-            return this.moonrise$getEntityLookup().addNewEntity(entity); // Paper - rewrite chunk system
++            boolean added = this.moonrise$getEntityLookup().addNewEntity(entity); // Paper - rewrite chunk system
++            if (added) puregero.multipaper.MultiPaperEntitiesHandler.onEntitySpawn(entity); // MultiPaper
++            return added;
+         }
+     }
+ 
+@@ -1983,12 +2006,6 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         this.updateNeighborsAt(pos, sourceBlock, ExperimentalRedstoneUtils.initialOrientation(this, null, null));
+     }
+ 
+-    @Override
+-    public void updateNeighborsAt(final BlockPos pos, final Block sourceBlock, final @Nullable Orientation orientation) {
+-        if (captureBlockStates) { return; } // Paper - Cancel all physics during placement
+-        this.neighborUpdater.updateNeighborsAtExceptFromFacing(pos, sourceBlock, null, orientation);
+-    }
+-
+     @Override
+     public void updateNeighborsAtExceptFromFacing(
+         final BlockPos pos, final Block blockObject, final Direction skipDirection, final @Nullable Orientation orientation
+@@ -2637,5 +2654,6 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     public WorldBorder getWorldBorder() {
+         WorldBorder worldBorder = this.getDataStorage().computeIfAbsent(WorldBorder.TYPE);
+         worldBorder.applyInitialSettings(this.levelData.getGameTime());
++        worldBorder.world = this; // MultiPaper - associate loaded border with its world for synchronization
+         return worldBorder;
+     }

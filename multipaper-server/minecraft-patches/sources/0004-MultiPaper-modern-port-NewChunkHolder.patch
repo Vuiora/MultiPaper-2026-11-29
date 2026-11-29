@@ -1,0 +1,132 @@
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -68,6 +68,21 @@ public final class NewChunkHolder {
+ 
+     public final ChunkTaskScheduler scheduler;
+ 
++    public puregero.multipaper.ExternalServer externalOwner; // MultiPaper - Chunk owner
++    public java.util.Set<puregero.multipaper.ExternalServer> externalSubscribers = java.util.concurrent.ConcurrentHashMap.newKeySet(); // MultiPaper - Chunk subscribers
++    public java.util.Set<puregero.multipaper.ExternalServer> externalEntitiesSubscribers = java.util.concurrent.ConcurrentHashMap.newKeySet(); // MultiPaper - entity subscribers
++    public volatile boolean multiPaperEntitiesReady = false; // MultiPaper - entity data installed and safe to serve to peers
++    public boolean hasExternalLockRequest = false; // MultiPaper - Have we sent a request to lock this chunk?
++
++    // MultiPaper start - guard forced remote chunk replacement against active generation
++    public boolean canBeForceUnloadedForMultiPaper() {
++        // Caller holds the scheduling lock.
++        return this.isSafeToUnload() == null
++                && !this.processingFullStatus && this.pendingFullChunkStatus == this.currentFullChunkStatus
++                && this.unloadState == null;
++    }
++    // MultiPaper end
++
+     // load/unload state
+ 
+     // chunk data state
+@@ -451,6 +466,24 @@ public final class NewChunkHolder {
+ 
+     private ChunkAccess currentChunk;
+ 
++    // MultiPaper start - listen for loading of the current chunk
++    private java.util.concurrent.CompletableFuture<ChunkAccess> onCurrentChunkLoaded;
++    public java.util.concurrent.CompletableFuture<ChunkAccess> onCurrentChunkLoaded() {
++        if (!this.hasGenerationTask()) {
++            if (onCurrentChunkLoaded == null || (onCurrentChunkLoaded.isDone() && onCurrentChunkLoaded.getNow(null) != currentChunk)) {
++                onCurrentChunkLoaded = java.util.concurrent.CompletableFuture.completedFuture(currentChunk);
++            }
++            return onCurrentChunkLoaded;
++        }
++
++        if (onCurrentChunkLoaded == null || onCurrentChunkLoaded.isDone()) {
++            onCurrentChunkLoaded = new java.util.concurrent.CompletableFuture<>();
++        }
++
++        return onCurrentChunkLoaded;
++    }
++    // MultiPaper end - listen for loading of the current chunk
++
+     // generation status state
+ 
+     /**
+@@ -866,13 +899,14 @@ public final class NewChunkHolder {
+         return this.unloadState = (chunk != null || entityChunk != null || poiChunk != null) ? new UnloadState(this, chunk, entityChunk, poiChunk) : null;
+     }
+ 
+-    void unloadStage2(final UnloadState state) {
++    void unloadStage2(final UnloadState state) { unloadStage2(state, false); } // MultiPaper - add option to not save chunk
++    void unloadStage2(final UnloadState state, boolean doNotSaveChunk) { // MultiPaper - add option to not save chunk
+         this.unloadState = null;
+         final ChunkAccess chunk = state.chunk();
+         final ChunkEntitySlices entityChunk = state.entityChunk();
+         final PoiChunk poiChunk = state.poiChunk();
+ 
+-        final boolean shouldLevelChunkNotSave = PlatformHooks.get().forceNoSave(chunk);
++        final boolean shouldLevelChunkNotSave = doNotSaveChunk || PlatformHooks.get().forceNoSave(chunk); // MultiPaper - add option to not save chunk
+ 
+         // unload chunk data
+         if (chunk != null) {
+@@ -891,12 +925,17 @@ public final class NewChunkHolder {
+             }
+ 
+             this.asyncCompleteUnloadTask(MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, chunkWrite[0]);
++
++            puregero.multipaper.MultiPaperChunkHandler.onChunkUnload(this, chunk, entityChunk, chunkWrite[0]); // MultiPaper - release ownership after the unload snapshot is durable
+         }
+ 
+         // unload entity data
+         if (entityChunk != null) {
+             final Completable<CompoundTag>[] entityWrite = new Completable[1];
++            this.multiPaperEntitiesReady = false; // MultiPaper
++            puregero.multipaper.MultiPaperEntitiesHandler.onEntitiesUnload(this); // MultiPaper
+-            this.saveEntities(entityChunk, true, entityWrite);
++            if (!doNotSaveChunk) // MultiPaper - add option to not save chunk
++                this.saveEntities(entityChunk, true, entityWrite);
+ 
+             if (entityChunk.unload()) {
+                 final ReentrantAreaLock.Node schedulingLock = this.scheduler.schedulingLockArea.lock(this.chunkX, this.chunkZ);
+@@ -1169,6 +1208,7 @@ public final class NewChunkHolder {
+                 for (int dx = -NEIGHBOUR_RADIUS; dx <= NEIGHBOUR_RADIUS; ++dx) {
+                     final NewChunkHolder holder = (dx | dz) == 0 ? this : this.scheduler.chunkHolderManager.getChunkHolder(dx + this.chunkX, dz + this.chunkZ);
+                     if (loaded) {
++                        if (holder == null) LOGGER.warn("Holder for ({},{}) is null while updating full status for ({},{})", dx + this.chunkX, dz + this.chunkZ, this.chunkX, this.chunkZ); // MultiPaper
+                         if (holder.setNeighbourFullLoaded(-dx, -dz)) {
+                             changedFullStatus.add(holder);
+                         }
+@@ -1226,3 +1266,9 @@ public final class NewChunkHolder {
+     private void changeEntityChunkStatus(final FullChunkStatus toStatus) {
+-        ((ChunkSystemServerLevel)this.world).moonrise$getEntityLookup().chunkStatusChange(this.chunkX, this.chunkZ, toStatus);
++        final var entityLookup = ((ChunkSystemServerLevel)this.world).moonrise$getEntityLookup();
++        final var entityChunk = entityLookup.getChunk(this.chunkX, this.chunkZ);
++        // A forced remote replacement can remove empty entity slices before queued status work runs.
++        // A subsequently loaded slice is initialized from this holder's current status.
++        if (entityChunk != null) {
++            entityChunk.updateStatus(toStatus, entityLookup);
++        }
+     }
+@@ -1465,6 +1511,8 @@ public final class NewChunkHolder {
+         CHUNK_COMPLETION_ARRAY_HANDLE.setVolatile(this.chunkCompletions, newStatus.getIndex(), completion);
+         this.lastChunkCompletion = completion;
+ 
++        puregero.multipaper.MultiPaper.getConnection().send(new puregero.multipaper.mastermessagingprotocol.messages.masterbound.SubscribeChunkMessage(world.getWorld().getName(), chunkX, chunkZ)); // MultiPaper - ensure we're subscribed to this chunk
++
+         final ChunkStatus requestedGenStatus = this.requestedGenStatus;
+ 
+         List<NewChunkHolder> needsScheduling = null;
+@@ -1542,6 +1590,8 @@ public final class NewChunkHolder {
+ 
+             this.scheduleNeighbours(needsScheduling, scheduleList);
+         }
++
++        if (onCurrentChunkLoaded != null) onCurrentChunkLoaded.completeAsync(() -> currentChunk, world.getServer()::scheduleOnMain); // MultiPaper - listen for loading of the current chunk
+     }
+ 
+     private void scheduleNeighbours(final List<NewChunkHolder> needsScheduling, final List<ChunkProgressionTask> scheduleList) {
+@@ -1789,1 +1839,2 @@ private boolean saveEntities(final ChunkEntitySlices entities, final boolean unloading, final Completable<CompoundTag>[] entitySave) {
++                puregero.multipaper.MultiPaperEntitiesHandler.willWriteEntities(this); // MultiPaper
+                 MoonriseRegionFileIO.scheduleSave(
+@@ -1850,5 +1901,6 @@ private boolean saveEntities(final ChunkEntitySlices entities, final boolean unloading, final Completable<CompoundTag>[] entitySave) {
+             if (save == null && this.lastEntitySaveNull) {
+                 return false;
+             }
++            puregero.multipaper.MultiPaperEntitiesHandler.willWriteEntities(this); // MultiPaper
+ 
+             MoonriseRegionFileIO.scheduleSave(this.world, this.chunkX, this.chunkZ, save, MoonriseRegionFileIO.RegionFileType.ENTITY_DATA);

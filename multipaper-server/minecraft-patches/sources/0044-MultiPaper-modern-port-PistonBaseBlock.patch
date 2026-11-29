@@ -1,0 +1,38 @@
+--- a/net/minecraft/world/level/block/piston/PistonBaseBlock.java
++++ b/net/minecraft/world/level/block/piston/PistonBaseBlock.java
+@@ -9,4 +9,6 @@ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.sounds.SoundEvents;
+ import net.minecraft.sounds.SoundSource;
++import puregero.multipaper.externalserverprotocol.PistonMoveBlockEndPacket;
++import puregero.multipaper.externalserverprotocol.PistonMoveBlockStartPacket;
+ import net.minecraft.tags.BlockTags;
+ import net.minecraft.util.RandomSource;
+@@ -220,1 +222,5 @@ public class PistonBaseBlock extends DirectionalBlock {
+-                        level.removeBlock(pos.relative(direction), false);
++                        BlockPos headPos = pos.relative(direction);
++                        BlockState headState = level.getBlockState(headPos);
++                        if (PistonMoveBlockEndPacket.shouldRemoveRetractionHead(headState)) {
++                            level.removeBlock(headPos, false);
++                        }
+@@ -382,20 +388,13 @@ public class PistonBaseBlock extends DirectionalBlock {
+             pos = pos.relative(pushDirection);
+             deleteAfterMove.remove(pos);
+-            BlockState actualState = Blocks.MOVING_PISTON.defaultBlockState().setValue(FACING, direction);
+-            level.setBlock(pos, actualState, Block.UPDATE_NONE | Block.UPDATE_MOVE_BY_PISTON);
+             // Paper start - fix a variety of piston desync dupes
+             if (!allowDesync) {
+                 blockState = level.getBlockState(oldPos);
+                 deleteAfterMove.replace(oldPos, blockState);
+             }
+-            level.setBlockEntity(
+-                MovingPistonBlock.newMovingBlockEntity(pos, actualState, allowDesync ? toPushShapes.get(i) : blockState, direction, extending, false)
+-            );
+-            if (!allowDesync) {
+-                level.setBlock(oldPos, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_MOVE_BY_PISTON | Block.UPDATE_SKIP_ON_PLACE); // set air to prevent later physics updates from seeing this block
+-            }
+             // Paper end - fix a variety of piston desync dupes
++            PistonMoveBlockStartPacket.startBlockMove((ServerLevel) level, oldPos, pos, direction, extending);
+             toUpdate[updateIndex++] = blockState;
+         }
+ 
+         if (extending) {

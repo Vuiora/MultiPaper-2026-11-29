@@ -1,0 +1,407 @@
+--- a/purpur-server/build.gradle.kts
++++ b/purpur-server/build.gradle.kts
+@@ -36,6 +_,25 @@
+     activeFork = purpur
+     // Purpur end - Rebrand
+ 
++    // MultiPaper start - Rebrand
++    val multipaper = forks.register("multipaper") {
++        serverDirectory.set(rootDirectory.dir("multipaper-server"))
++        forks = purpur
++        upstream.patchRepo("paperServer") {
++            upstreamRepo = purpur.patchedRepo("paperServer")
++            patchesDir = rootDirectory.dir("multipaper-server/paper-patches")
++            outputDir = rootDirectory.dir("paper-server")
++        }
++        upstream.patchDir("purpurServer") {
++            upstreamPath = "purpur-server"
++            excludes = setOf("src/minecraft", "paper-patches", "minecraft-patches", "build.gradle.kts", "build.gradle.kts.patch")
++            patchesDir = rootDirectory.dir("multipaper-server/purpur-patches")
++            outputDir = rootDirectory.dir("purpur-server")
++        }
++    }
++    activeFork = multipaper
++    // MultiPaper end - Rebrand
++
+     /*updatingMinecraft { // Purpur start - Rebrand - we don't need this
+         //oldPaperCommit = "e5fe71723e2ffde7cc9fafc085ac3bb73e63175e"
+     }*/ // Purpur end - Rebrand - we don't need this
+@@ -105,10 +_,14 @@
+     main {
+         java { srcDir("../paper-server/src/main/java") }
+         resources { srcDir("../paper-server/src/main/resources") }
++        java { srcDir("../purpur-server/src/main/java") } // MultiPaper - Rebrand
++        resources { srcDir("../purpur-server/src/main/resources") } // MultiPaper - Rebrand
+     }
+     test {
+         java { srcDir("../paper-server/src/test/java") }
+         resources { srcDir("../paper-server/src/test/resources") }
++        java { srcDir("../purpur-server/src/test/java") } // MultiPaper - Rebrand
++        resources { srcDir("../purpur-server/src/test/resources") } // MultiPaper - Rebrand
+     }
+ }
+ val log4jPlugins = sourceSets.create("log4jPlugins") {
+@@ -137,7 +_,7 @@
+ }
+ 
+ dependencies {
+-    implementation(project(":purpur-api")) // Purpur
++    implementation(project(":multipaper-api")) // Purpur // MultiPaper
+     implementation(platform("ca.spottedleaf.leafpile:bom:1.2.4"))
+     implementation("ca.spottedleaf.leafpile:common")
+     implementation("ca.spottedleaf.leafpile:concurrentutil")
+@@ -205,14 +_,14 @@
+         val gitBranch = git.exec(providers, "rev-parse", "--abbrev-ref", "HEAD").get().trim()
+         attributes(
+             "Main-Class" to "org.bukkit.craftbukkit.Main",
+-            "Implementation-Title" to "Purpur", // Purpur
++            "Implementation-Title" to "MultiPaper", // Purpur // MultiPaper
+             "Implementation-Version" to implementationVersion,
+             "Implementation-Vendor" to date,
+-            "Specification-Title" to "Purpur", // Purpur
++            "Specification-Title" to "MultiPaper", // Purpur // MultiPaper
+             "Specification-Version" to project.version,
+-            "Specification-Vendor" to "Purpur Team", // Purpur
+-            "Brand-Id" to "purpurmc:purpur", // Purpur
+-            "Brand-Name" to "Purpur", // Purpur
++            "Specification-Vendor" to "MultiPaper Team", // Purpur // MultiPaper
++            "Brand-Id" to "multipaper:multipaper", // Purpur // MultiPaper
++            "Brand-Name" to "MultiPaper", // Purpur // MultiPaper
+             "Build-Number" to (build ?: ""),
+             "Build-Time" to buildTime.toString(),
+             "Git-Branch" to gitBranch,
+@@ -256,6 +_,7 @@
+ tasks.named<JavaCompile>(log4jPlugins.compileJavaTaskName) {
+     options.compilerArgs.addAll(
+         listOf(
+             "-Alog4j.graalvm.groupId=${project.group}",
+             "-Alog4j.graalvm.artifactId=${project.name}"
+         )
+@@ -266,2 +_,282 @@
++val applyMultiPaperChunkHolderBasePatch = tasks.register("applyMultiPaperChunkHolderBasePatch") {
++    dependsOn("applyMinecraftPatches")
++    doLast {
++        val patchFile = rootProject.file("multipaper-server/minecraft-patches/sources/0004-MultiPaper-modern-port-NewChunkHolder.patch")
++        val sourceRoot = "multipaper-server/src/minecraft/java"
++        val check = services.execOperations.exec {
++            workingDir(rootProject.projectDir)
++            commandLine("git", "apply", "--ignore-space-change", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++            isIgnoreExitValue = true
++        }
++        if (check.exitValue == 0) {
++            services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--whitespace=nowarn", "--directory=$sourceRoot", patchFile.absolutePath)
++            }
++        } else {
++            val alreadyApplied = services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--reverse", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++                isIgnoreExitValue = true
++            }
++            if (alreadyApplied.exitValue != 0) {
++                throw GradleException("Could not apply MultiPaper NewChunkHolder base patch to regenerated NewChunkHolder.java")
++            }
++        }
++    }
++}
++
++val applyDurableScheduledTickReplayGuardPatch = tasks.register("applyDurableScheduledTickReplayGuardPatch") {
++    dependsOn("applyMinecraftPatches")
++    doLast {
++        val worldUuidPatch = rootProject.file("multipaper-server/minecraft-patches/sources/0077-MultiPaper-share-world-uuid.patch")
++        val sourceRoot = "multipaper-server/src/minecraft/java"
++        val worldUuidCheck = services.execOperations.exec {
++            workingDir(rootProject.projectDir)
++            commandLine("git", "apply", "--ignore-space-change", "--check", "--directory=$sourceRoot", worldUuidPatch.absolutePath)
++            isIgnoreExitValue = true
++        }
++        if (worldUuidCheck.exitValue == 0) {
++            services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--whitespace=nowarn", "--directory=$sourceRoot", worldUuidPatch.absolutePath)
++            }
++        } else {
++            val worldUuidAlreadyApplied = services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--reverse", "--check", "--directory=$sourceRoot", worldUuidPatch.absolutePath)
++                isIgnoreExitValue = true
++            }
++            if (worldUuidAlreadyApplied.exitValue != 0) {
++                throw GradleException("Could not apply shared world UUID patch to regenerated ServerLevel.java")
++            }
++        }
++
++        val patchFile = rootProject.file("multipaper-server/minecraft-patches/sources/0072-MultiPaper-wire-level-ticks-durable-replay-guard.patch")
++        val check = services.execOperations.exec {
++            workingDir(rootProject.projectDir)
++            commandLine("git", "apply", "--ignore-space-change", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++            isIgnoreExitValue = true
++        }
++        if (check.exitValue == 0) {
++            services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--whitespace=nowarn", "--directory=$sourceRoot", patchFile.absolutePath)
++            }
++        } else {
++            val alreadyApplied = services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--reverse", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++                isIgnoreExitValue = true
++            }
++            if (alreadyApplied.exitValue != 0) {
++                throw GradleException("Could not apply durable scheduled-tick replay guard patch to regenerated ServerLevel.java")
++            }
++        }
++    }
++}
++
++val applyEntitySubscriptionReadinessPatch = tasks.register("applyEntitySubscriptionReadinessPatch") {
++    dependsOn(applyMultiPaperChunkHolderBasePatch)
++    doLast {
++        val patchFile = rootProject.file("multipaper-server/minecraft-patches/sources/0073-MultiPaper-subscribe-after-entity-load.patch")
++        val sourceRoot = "multipaper-server/src/minecraft/java"
++        val check = services.execOperations.exec {
++            workingDir(rootProject.projectDir)
++            commandLine("git", "apply", "--ignore-space-change", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++            isIgnoreExitValue = true
++        }
++        if (check.exitValue == 0) {
++            services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--whitespace=nowarn", "--directory=$sourceRoot", patchFile.absolutePath)
++            }
++        } else {
++            val alreadyApplied = services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--reverse", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++                isIgnoreExitValue = true
++            }
++            if (alreadyApplied.exitValue != 0) {
++                throw GradleException("Could not apply entity subscription readiness patch to regenerated NewChunkHolder.java")
++            }
++        }
++    }
++}
++
++val applyTransientEntitySavePatch = tasks.register("applyTransientEntitySavePatch") {
++    dependsOn(applyEntitySubscriptionReadinessPatch)
++    doLast {
++        val patchFile = rootProject.file("multipaper-server/minecraft-patches/sources/0075-MultiPaper-process-transient-entity-saves-on-Master.patch")
++        val sourceRoot = "multipaper-server/src/minecraft/java"
++        val sourceFile = rootProject.file("$sourceRoot/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java")
++        if (sourceFile.readText().contains("save.putBoolean(\"multipaper.transient\", true);")) {
++            return@doLast
++        }
++        val check = services.execOperations.exec {
++            workingDir(rootProject.projectDir)
++            commandLine("git", "apply", "--ignore-space-change", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++            isIgnoreExitValue = true
++        }
++        if (check.exitValue == 0) {
++            services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--whitespace=nowarn", "--directory=$sourceRoot", patchFile.absolutePath)
++            }
++        } else {
++            val alreadyApplied = services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--reverse", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++                isIgnoreExitValue = true
++            }
++            if (alreadyApplied.exitValue != 0) {
++                throw GradleException("Could not apply transient entity save patch to regenerated NewChunkHolder.java")
++            }
++        }
++    }
++}
++
++val applyEntitySpawnSynchronizationPatch = tasks.register("applyEntitySpawnSynchronizationPatch") {
++    dependsOn(applyDurableScheduledTickReplayGuardPatch)
++    doLast {
++        val patchFile = rootProject.file("multipaper-server/minecraft-patches/sources/0074-MultiPaper-broadcast-entity-spawns.patch")
++        val sourceRoot = "multipaper-server/src/minecraft/java"
++        val check = services.execOperations.exec {
++            workingDir(rootProject.projectDir)
++            commandLine("git", "apply", "--ignore-space-change", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++            isIgnoreExitValue = true
++        }
++        if (check.exitValue == 0) {
++            services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--whitespace=nowarn", "--directory=$sourceRoot", patchFile.absolutePath)
++            }
++        } else {
++            val alreadyApplied = services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--reverse", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++                isIgnoreExitValue = true
++            }
++            if (alreadyApplied.exitValue != 0) {
++                throw GradleException("Could not apply entity spawn synchronization patch to regenerated ServerLevel.java")
++            }
++        }
++    }
++}
++
++val applyRemoteInventoryClickGatePatch = tasks.register("applyRemoteInventoryClickGatePatch") {
++    dependsOn("applyMinecraftPatches")
++    doLast {
++        val patchFile = rootProject.file("multipaper-server/minecraft-patches/sources/0080-MultiPaper-reject-unsafe-remote-inventory-clicks.patch")
++        val sourceRoot = "multipaper-server/src/minecraft/java"
++        val sourceFile = rootProject.file("$sourceRoot/net/minecraft/server/network/ServerGamePacketListenerImpl.java")
++        if (sourceFile.readText().contains("rejectUnsafeRemotePlayerInventoryClick(this.player)")) {
++            return@doLast
++        }
++
++        val check = services.execOperations.exec {
++            workingDir(rootProject.projectDir)
++            commandLine("git", "apply", "--ignore-space-change", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++            isIgnoreExitValue = true
++        }
++        if (check.exitValue == 0) {
++            services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--whitespace=nowarn", "--directory=$sourceRoot", patchFile.absolutePath)
++            }
++        } else {
++            val alreadyApplied = services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--reverse", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++                isIgnoreExitValue = true
++            }
++            if (alreadyApplied.exitValue != 0) {
++                throw GradleException("Could not apply remote inventory click gate to regenerated ServerGamePacketListenerImpl.java")
++            }
++        }
++    }
++}
++
++val applyRealPlayerQuitAnnouncementGuardPatch = tasks.register("applyRealPlayerQuitAnnouncementGuardPatch") {
++    // Both patches edit ServerGamePacketListenerImpl.java. Serialize them so
++    // parallel Gradle workers cannot overwrite one patch with the other.
++    dependsOn(applyRemoteInventoryClickGatePatch)
++    doLast {
++        val patchFile = rootProject.file("multipaper-server/minecraft-patches/sources/0081-MultiPaper-only-broadcast-real-player-quit.patch")
++        val sourceRoot = "multipaper-server/src/minecraft/java"
++        val sourceFile = rootProject.file("$sourceRoot/net/minecraft/server/network/ServerGamePacketListenerImpl.java")
++        val guard = "if ((quitMessage != null) && !quitMessage.equals(net.kyori.adventure.text.Component.empty()) && puregero.multipaper.MultiPaper.isRealPlayer(this.player)) {"
++        if (sourceFile.readText().contains(guard)) {
++            return@doLast
++        }
++
++        val check = services.execOperations.exec {
++            workingDir(rootProject.projectDir)
++            commandLine("git", "apply", "--ignore-space-change", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++            isIgnoreExitValue = true
++        }
++        if (check.exitValue == 0) {
++            services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--whitespace=nowarn", "--directory=$sourceRoot", patchFile.absolutePath)
++            }
++        } else {
++            val alreadyApplied = services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--reverse", "--check", "--directory=$sourceRoot", patchFile.absolutePath)
++                isIgnoreExitValue = true
++            }
++            if (alreadyApplied.exitValue != 0) {
++                throw GradleException("Could not apply real-player quit announcement guard to regenerated ServerGamePacketListenerImpl.java")
++            }
++        }
++        if (!sourceFile.readText().contains(guard)) {
++            throw GradleException("Real-player quit announcement guard was not present after patching ServerGamePacketListenerImpl.java")
++        }
++
++        val selectedSlotPatch = rootProject.file("multipaper-server/minecraft-patches/sources/0082-MultiPaper-sync-selected-hotbar-slot.patch")
++        val selectedSlotMarker = "puregero.multipaper.MultiPaperPlayerHandler.handleSetCarriedItem(this.player, packet);"
++        if (!sourceFile.readText().contains(selectedSlotMarker)) {
++            val selectedSlotCheck = services.execOperations.exec {
++                workingDir(rootProject.projectDir)
++                commandLine("git", "apply", "--ignore-space-change", "--check", "--directory=$sourceRoot", selectedSlotPatch.absolutePath)
++                isIgnoreExitValue = true
++            }
++            if (selectedSlotCheck.exitValue == 0) {
++                services.execOperations.exec {
++                    workingDir(rootProject.projectDir)
++                    commandLine("git", "apply", "--ignore-space-change", "--whitespace=nowarn", "--directory=$sourceRoot", selectedSlotPatch.absolutePath)
++                }
++            } else {
++                val selectedSlotAlreadyApplied = services.execOperations.exec {
++                    workingDir(rootProject.projectDir)
++                    commandLine("git", "apply", "--ignore-space-change", "--reverse", "--check", "--directory=$sourceRoot", selectedSlotPatch.absolutePath)
++                    isIgnoreExitValue = true
++                }
++                if (selectedSlotAlreadyApplied.exitValue != 0) {
++                    throw GradleException("Could not apply selected hotbar slot synchronization to regenerated ServerGamePacketListenerImpl.java")
++                }
++            }
++        }
++        if (!sourceFile.readText().contains(selectedSlotMarker)) {
++            throw GradleException("Selected hotbar slot synchronization was not present after patching ServerGamePacketListenerImpl.java")
++        }
++    }
++}
++
++val normalizeLevelEntityGetterAdapterQuery = tasks.register("normalizeLevelEntityGetterAdapterQuery") {
++    // Vineflower can fail decompiling this generic bridge with a
++    // ConcurrentModificationException and emit an empty method body. Keep the
++    // compiled entity lookup behavior stable across clean source generations.
++    dependsOn("applyMinecraftPatches")
++    doLast {
++        val sourceFile = rootProject.file("multipaper-server/src/minecraft/java/net/minecraft/world/level/entity/LevelEntityGetterAdapter.java")
++        val source = sourceFile.readText()
++        val signature = "    public <U extends T> void get(final EntityTypeTest<T, U> type, final AbortableIterationConsumer<U> consumer) {"
++        val methodPattern = Regex("(?s)    public <U extends T> void get\\(final EntityTypeTest<T, U> type, final AbortableIterationConsumer<U> consumer\\) \\{.*?\\r?\\n    \\}")
++        if (!source.contains("private final EntityLookup<T> visibleEntities;")) {
++            throw GradleException("Unexpected LevelEntityGetterAdapter source: visible entity lookup field is missing")
++        }
++        if (methodPattern.findAll(source).count() != 1) {
++            throw GradleException("Expected exactly one LevelEntityGetterAdapter entity-type query method")
++        }
++
++        val newline = if ("\r\n" in source) "\r\n" else "\n"
++        val replacement = listOf(
++            signature,
++            "        this.visibleEntities.getEntities(type, consumer);",
++            "    }"
++        ).joinToString(newline)
++        val normalized = methodPattern.replace(source, replacement)
++        if (normalized != source) {
++            sourceFile.writeText(normalized)
++        }
++        if (!sourceFile.readText().contains(replacement)) {
++            throw GradleException("LevelEntityGetterAdapter entity-type query was not normalized")
++        }
++    }
++}
++
+ tasks.withType<JavaCompile>().configureEach {
++    dependsOn("applyMinecraftPatches")
++    dependsOn(normalizeLevelEntityGetterAdapterQuery)
++    dependsOn(applyDurableScheduledTickReplayGuardPatch)
++    dependsOn(applyEntitySubscriptionReadinessPatch)
++    dependsOn(applyTransientEntitySavePatch)
++    dependsOn(applyEntitySpawnSynchronizationPatch)
++    dependsOn(applyRemoteInventoryClickGatePatch)
++    dependsOn(applyRealPlayerQuitAnnouncementGuardPatch)
++    dependsOn("applyPaperServerFilePatches", "applyPaperServerFeaturePatches")
++    dependsOn("applyPurpurServerPatches")
+     options.forkOptions.memoryMaximumSize = "1G"
++    options.debugOptions.debugLevel = "source,lines"
+@@ -269,1 +_,7 @@
+ }
++
++tasks.withType<ProcessResources>().configureEach {
++    dependsOn("applyMinecraftPatches")
++    dependsOn("applyPaperServerFilePatches", "applyPaperServerFeaturePatches")
++    dependsOn("applyPurpurServerPatches")
++}
+@@ -51,4 +_,6 @@
+ abstract class Services {
+     @get:Inject
+     abstract val archiveOperations: ArchiveOperations
++    @get:Inject
++    abstract val execOperations: org.gradle.process.ExecOperations
+ }

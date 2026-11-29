@@ -1,5 +1,6 @@
 package puregero.multipaper.server;
 
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import puregero.multipaper.mastermessagingprotocol.MessageBootstrap;
 import puregero.multipaper.mastermessagingprotocol.messages.masterbound.MasterBoundMessage;
@@ -8,9 +9,11 @@ import puregero.multipaper.mastermessagingprotocol.messages.serverbound.ServerBo
 import puregero.multipaper.mastermessagingprotocol.messages.serverbound.ServerBoundProtocol;
 import puregero.multipaper.server.proxy.ProxyServer;
 import puregero.multipaper.server.util.LogToFile;
+import puregero.multipaper.server.util.RegionFileCache;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
+import java.net.InetSocketAddress;
 import java.util.UUID;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
@@ -77,6 +80,8 @@ public class MultiPaperServer extends MessageBootstrap<MasterBoundMessage, Serve
         this(null, port);
     }
 
+    private volatile Channel serverChannel;
+
     public MultiPaperServer(String address, int port) {
         super(new MasterBoundProtocol(), new ServerBoundProtocol(), channel -> channel.pipeline().addLast(new ServerConnection(channel)));
 
@@ -87,6 +92,8 @@ public class MultiPaperServer extends MessageBootstrap<MasterBoundMessage, Serve
             future = this.listenOn(address, port);
         }
 
+        this.serverChannel = future.channel();
+
         future.addListener(f -> {
             if (f.cause() != null) {
                 f.cause().printStackTrace();
@@ -94,6 +101,14 @@ public class MultiPaperServer extends MessageBootstrap<MasterBoundMessage, Serve
                 System.out.println("[MultiPaperMaster] Listening on " + (address == null ? "0.0.0.0" : address) + ":" + port);
             }
         });
+    }
+
+    public int getLocalPort() {
+        return ((InetSocketAddress) serverChannel.localAddress()).getPort();
+    }
+
+    public void closeServerChannel() {
+        serverChannel.close();
     }
 
     private static void setupGracefulShutdown() {
@@ -110,6 +125,12 @@ public class MultiPaperServer extends MessageBootstrap<MasterBoundMessage, Serve
             }
 
             awaitAsyncTasks();
+            try {
+                RegionFileCache.closeAll();
+            } catch (java.io.IOException e) {
+                System.err.println("Failed to close cached region files cleanly.");
+                e.printStackTrace();
+            }
         });
         Runtime.getRuntime().addShutdownHook(shutdownListener);
     }

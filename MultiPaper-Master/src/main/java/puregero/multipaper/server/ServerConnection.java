@@ -9,8 +9,11 @@ import puregero.multipaper.mastermessagingprotocol.messages.serverbound.Shutdown
 import puregero.multipaper.server.handlers.*;
 
 import java.net.InetSocketAddress;
+import java.net.SocketException;
 import java.net.SocketAddress;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
@@ -22,11 +25,21 @@ public class ServerConnection extends MasterBoundMessageHandler {
     private long lastPing = System.currentTimeMillis();
     private final CircularTimer timer = new CircularTimer();
     public final HashSet<UUID> playerUUIDs = new HashSet<>();
+    private final Set<UUID> disconnectingPlayers = ConcurrentHashMap.newKeySet();
     private final List<Player> players = new ArrayList<>();
     private double tps;
     private int port = -1;
+    private volatile boolean started;
     private String host;
     private UUID uuid;
+    private volatile boolean playerDataTransactionCapabilityChallengeSent;
+    private volatile boolean playerDataTransactionProtocolSupported;
+    private volatile boolean playerSessionCapabilityChallengeSent;
+    private volatile boolean playerSessionProtocolSupported;
+    private volatile boolean playerInventoryOwnerTransactionCapabilityChallengeSent;
+    private volatile boolean playerInventoryOwnerTransactionProtocolSupported;
+    private final Map<UUID, UUID> playerSessionIds = new ConcurrentHashMap<>();
+    private final Map<String, ServerAnnouncement> announcedServers = new ConcurrentHashMap<>();
 
     /**
      * This connection map may include dead servers! Check if a server is alive
@@ -67,6 +80,38 @@ public class ServerConnection extends MasterBoundMessageHandler {
         return connections;
     }
 
+    /**
+     * Resolve a player owner only when the connected-server registry has one
+     * unambiguous owner and that owner has negotiated and registered the exact
+     * live session epoch. Inventory transaction handlers must fail closed when
+     * ownership or session identity is ambiguous.
+     */
+    public static ServerConnection findPlayerInventoryOwner(UUID playerId, UUID sessionId) {
+        if (playerId == null || sessionId == null || sessionId.equals(new UUID(0, 0))) {
+            return null;
+        }
+
+        ServerConnection owner = null;
+        for (ServerConnection connection : connections) {
+            if (!connection.hasPlayer(playerId)) {
+                continue;
+            }
+            if (owner != null) {
+                return null;
+            }
+            owner = connection;
+        }
+
+        if (owner == null
+                || !owner.supportsPlayerInventoryOwnerTransactionProtocol()
+                || owner.isPlayerDisconnecting(playerId)
+                || !sessionId.equals(owner.getPlayerSessionId(playerId))) {
+            return null;
+        }
+
+        return owner;
+    }
+
     public SocketChannel getChannel() {
         return channel;
     }
@@ -77,6 +122,16 @@ public class ServerConnection extends MasterBoundMessageHandler {
 
     public void send(ServerBoundMessage message, Consumer<MasterBoundMessage> callback) {
         send(setCallback(message, callback));
+    }
+
+    public CompletableFuture<MasterBoundMessage> sendAndAwaitReply(ServerBoundMessage message, long timeout, TimeUnit unit) {
+        CompletableFuture<MasterBoundMessage> reply = setCallbackFuture(message, timeout, unit);
+        channel.writeAndFlush(message).addListener(write -> {
+            if (!write.isSuccess()) {
+                reply.completeExceptionally(write.cause());
+            }
+        });
+        return reply;
     }
 
     public void sendReply(ServerBoundMessage message, MasterBoundMessage inReplyTo) {
@@ -102,6 +157,39 @@ public class ServerConnection extends MasterBoundMessageHandler {
 
     @Override
     public void handle(HelloMessage message) {
+        if (message.getTransactionId() == MasterBoundProtocol.PLAYER_DATA_TRANSACTION_CAPABILITY_ID) {
+            if (playerDataTransactionCapabilityChallengeSent
+                    && Objects.equals(name, message.name)
+                    && Objects.equals(uuid, message.serverUuid)) {
+                playerDataTransactionProtocolSupported = true;
+            }
+            return;
+        }
+        if (message.getTransactionId() == MasterBoundProtocol.PLAYER_SESSION_CAPABILITY_ID) {
+            if (playerSessionCapabilityChallengeSent
+                    && Objects.equals(name, message.name)
+                    && Objects.equals(uuid, message.serverUuid)) {
+                playerSessionProtocolSupported = true;
+            }
+            return;
+        }
+        if (message.getTransactionId() == MasterBoundProtocol.PLAYER_INVENTORY_OWNER_TRANSACTION_CAPABILITY_ID) {
+            if (playerInventoryOwnerTransactionCapabilityChallengeSent
+                    && Objects.equals(name, message.name)
+                    && Objects.equals(uuid, message.serverUuid)) {
+                playerInventoryOwnerTransactionProtocolSupported = true;
+            }
+            return;
+        }
+
+        // Every new Hello starts a fresh negotiation. Do not carry a previous
+        // capability grant across a peer identity or protocol re-handshake.
+        playerDataTransactionProtocolSupported = false;
+        playerSessionProtocolSupported = false;
+        playerInventoryOwnerTransactionProtocolSupported = false;
+        playerDataTransactionCapabilityChallengeSent = false;
+        playerSessionCapabilityChallengeSent = false;
+        playerInventoryOwnerTransactionCapabilityChallengeSent = false;
         name = message.name;
         host = ((InetSocketAddress) getAddress()).getAddress().getHostAddress();
         uuid = message.serverUuid;
@@ -125,7 +213,20 @@ public class ServerConnection extends MasterBoundMessageHandler {
 
         System.out.println("Connection from " + getAddress() + " (" + name + ")");
 
-        send(new SetSecretMessage(MultiPaperServer.SECRET));
+        SetSecretMessage secret = new SetSecretMessage(MultiPaperServer.SECRET);
+        secret.setTransactionId(MasterBoundProtocol.PLAYER_DATA_TRANSACTION_CAPABILITY_ID);
+        playerDataTransactionCapabilityChallengeSent = true;
+        send(secret);
+
+        SetSecretMessage sessionSecret = new SetSecretMessage(MultiPaperServer.SECRET);
+        sessionSecret.setTransactionId(MasterBoundProtocol.PLAYER_SESSION_CAPABILITY_ID);
+        playerSessionCapabilityChallengeSent = true;
+        send(sessionSecret);
+
+        SetSecretMessage ownerInventorySecret = new SetSecretMessage(MultiPaperServer.SECRET);
+        ownerInventorySecret.setTransactionId(MasterBoundProtocol.PLAYER_INVENTORY_OWNER_TRANSACTION_CAPABILITY_ID);
+        playerInventoryOwnerTransactionCapabilityChallengeSent = true;
+        send(ownerInventorySecret);
     }
 
     @Override
@@ -136,14 +237,38 @@ public class ServerConnection extends MasterBoundMessageHandler {
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) {
+        java.util.concurrent.CompletableFuture<Void> chunkWritesDrained = ChunkLockManager.releaseAll(this);
+        EntitiesLockManager.releaseAll(this);
         EntitiesSubscriptionManager.unsubscribeAll(this);
-        ChunkSubscriptionManager.unsubscribeAndUnlockAll(this);
+        chunkWritesDrained.whenComplete((ignored, failure) -> {
+            if (failure != null) {
+                System.err.println("Could not drain accepted chunk writes before releasing ownership for " + name);
+                failure.printStackTrace();
+            }
+            ChunkSubscriptionManager.unsubscribeAndUnlockAll(this);
+        });
 
         synchronized (connections) {
+            synchronized (playerUUIDs) {
+                for (UUID playerId : playerUUIDs) {
+                    markPlayerDisconnecting(playerId);
+                }
+            }
             connections.remove(this);
         }
+        playerSessionIds.clear();
 
         System.out.println(ctx.channel().remoteAddress() + " (" + name + ") closed");
+    }
+
+    @Override
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+        if (cause instanceof SocketException) {
+            ctx.close();
+            return;
+        }
+
+        ctx.fireExceptionCaught(cause);
     }
 
     public String getBungeeCordName() {
@@ -168,8 +293,46 @@ public class ServerConnection extends MasterBoundMessageHandler {
 
     public boolean removePlayer(UUID uuid) {
         synchronized (playerUUIDs) {
-            return playerUUIDs.remove(uuid);
+            boolean removed = playerUUIDs.remove(uuid);
+            disconnectingPlayers.remove(uuid);
+            playerSessionIds.remove(uuid);
+            return removed;
         }
+    }
+
+    public boolean supportsPlayerSessionProtocol() {
+        return playerSessionProtocolSupported && connections.contains(this) && channel.isActive();
+    }
+
+    public UUID getPlayerSessionId(UUID playerId) {
+        return playerSessionIds.get(playerId);
+    }
+
+    public boolean registerPlayerSession(UUID playerId, UUID sessionId) {
+        if (!hasPlayer(playerId) || isPlayerDisconnecting(playerId) || !supportsPlayerSessionProtocol()
+                || sessionId == null || sessionId.equals(new UUID(0, 0))) {
+            return false;
+        }
+        playerSessionIds.put(playerId, sessionId);
+        return true;
+    }
+
+    public void markPlayerDisconnecting(UUID uuid) {
+        disconnectingPlayers.add(uuid);
+    }
+
+    public boolean isPlayerDisconnecting(UUID uuid) {
+        return disconnectingPlayers.contains(uuid);
+    }
+
+    public boolean supportsPlayerDataTransactionProtocol() {
+        return playerDataTransactionProtocolSupported && connections.contains(this) && channel.isActive();
+    }
+
+    public boolean supportsPlayerInventoryOwnerTransactionProtocol() {
+        return playerInventoryOwnerTransactionProtocolSupported
+                && supportsPlayerDataTransactionProtocol()
+                && supportsPlayerSessionProtocol();
     }
 
     public List<Player> getPlayers() {
@@ -200,6 +363,22 @@ public class ServerConnection extends MasterBoundMessageHandler {
         this.port = port;
     }
 
+    public boolean hasStarted() {
+        return started;
+    }
+
+    public void setStarted(boolean started) {
+        this.started = started;
+    }
+
+    public boolean markServerAnnounced(ServerConnection server) {
+        String serverName = server.getBungeeCordName();
+        ServerAnnouncement announcement = new ServerAnnouncement(server, server.getHost(), server.getPort());
+        return !announcement.equals(announcedServers.put(serverName, announcement));
+    }
+
+    private record ServerAnnouncement(ServerConnection connection, String host, int port) {}
+
     public String getHost() {
         return host;
     }
@@ -221,6 +400,11 @@ public class ServerConnection extends MasterBoundMessageHandler {
     @Override
     public void handle(ChunkChangedStatusMessage message) {
         ChunkChangedStatusHandler.handle(this, message);
+    }
+
+    @Override
+    public void handle(CommitPlayerDataTransactionMessage message) {
+        puregero.multipaper.server.handlers.CommitPlayerDataTransactionHandler.handle(this, message);
     }
 
     @Override
@@ -246,6 +430,11 @@ public class ServerConnection extends MasterBoundMessageHandler {
     @Override
     public void handle(PlayerDisconnectMessage message) {
         PlayerDisconnectHandler.handle(this, message);
+    }
+
+    @Override
+    public void handle(RegisterPlayerSessionMessage message) {
+        RegisterPlayerSessionHandler.handle(this, message);
     }
 
     @Override
@@ -406,6 +595,18 @@ public class ServerConnection extends MasterBoundMessageHandler {
     @Override
     public void handle(WriteUidMessage message) {
         WriteUidHandler.handle(this, message);
+    }
+
+    @Override
+    public void handle(PersistContainerTransactionMessage message) {
+        try {
+            ContainerTransactionManager.begin(message);
+            sendReply(new puregero.multipaper.mastermessagingprotocol.messages.serverbound.BooleanMessageReply(true), message);
+        } catch (Exception failure) {
+            System.err.println("Failed to persist container transaction " + message.transactionId + " for world " + message.world);
+            failure.printStackTrace();
+            sendReply(new puregero.multipaper.mastermessagingprotocol.messages.serverbound.BooleanMessageReply(false), message);
+        }
     }
 
     @Override

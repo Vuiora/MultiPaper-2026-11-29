@@ -44,6 +44,27 @@ public class HelloPacket {
         return null;
     }
 
+    /**
+     * Returns whether the initial packet is complete enough to inspect. The proxy must retain an
+     * incomplete handshake until the rest of its frame arrives; otherwise the forwarded hostname
+     * is sent without MultiPaper's address suffix and the backend rejects the connection when
+     * Bungee forwarding is enabled.
+     */
+    static boolean isComplete(ByteBuffer buffer) {
+        if (!buffer.hasRemaining()) {
+            return false;
+        }
+
+        int packetLength = buffer.get(buffer.position()) & 0xFF;
+        if (packetLength == 0xFE || packetLength > 127) {
+            // Legacy ping, or a multi-byte VarInt frame length. The existing proxy deliberately
+            // passes these through without rewriting the handshake.
+            return true;
+        }
+
+        return buffer.remaining() >= packetLength + 1;
+    }
+
     public void write(ByteBuffer buffer) {
         int lengthPosition = buffer.position();
         buffer.position(lengthPosition + 1);
@@ -61,6 +82,14 @@ public class HelloPacket {
         }
 
         buffer.put(lengthPosition, (byte) packetLength);
+    }
+
+    static String appendForwardingAddressIfMissing(String host, String address) {
+        if (host.indexOf(0) >= 0) {
+            // Preserve existing NUL-delimited proxy data (including Floodgate's encrypted login data).
+            return host;
+        }
+        return host + "\00" + address;
     }
 
     private static int readVarInt(ByteBuffer buffer) {

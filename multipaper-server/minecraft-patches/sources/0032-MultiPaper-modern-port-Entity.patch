@@ -1,0 +1,85 @@
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -156,6 +156,7 @@ import org.jetbrains.annotations.Contract;
+ import org.joml.Quaternionf;
+ import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
++import puregero.multipaper.MultiPaper;
+ 
+ public abstract class Entity
+     implements Nameable,
+@@ -305,6 +306,8 @@ public abstract class Entity
+     public boolean noPhysics;
+     public final RandomSource random; // Paper - Share random for entities to make them more random // Purpur - Add toggle for RNG manipulation
+     public int tickCount;
++    public boolean sendChangesThisTick = false; // MultiPaper - inactive entity synchronization
++    public volatile boolean fake = false; // MultiPaper - fake entity API
+     private int remainingFireTicks;
+     private final EntityFluidInteraction fluidInteraction = new EntityFluidInteraction(FLUIDS_WITH_CURRENT);
+     protected boolean wasTouchingWater;
+@@ -584,6 +587,6 @@ public Entity(final EntityType<?> type, final Level level) {
+         this.type = type;
+         this.level = level;
+-        this.id = level.getNextEntityId();
++        this.id = puregero.multipaper.MultiPaperEntityIdManager.next(); // MultiPaper - allocate entity ids across servers
+         this.dimensions = type.getDimensions();
+         this.maxAirTicks = level == null || this.getDefaultMaxAirSupply() != Entity.TOTAL_AIR_SUPPLY ? this.getDefaultMaxAirSupply() : this.level.purpurConfig.drowningAirTicks; // Purpur - Drowning Settings
+         // Purpur start - Add toggle for RNG manipulation
+@@ -674,4 +677,5 @@
+     public void kill(final ServerLevel level) {
++        if (puregero.multipaper.MultiPaperEntitiesHandler.requestKillFromNonOwner(this)) return; // MultiPaper - route explicit kills to the entity owner
+         this.remove(Entity.RemovalReason.KILLED, org.bukkit.event.entity.EntityRemoveEvent.Cause.DEATH); // CraftBukkit - add Bukkit remove cause
+         this.gameEvent(GameEvent.ENTITY_DIE);
+     }
+@@ -1923,6 +1927,11 @@ public abstract class Entity
+                 }
+ 
+                 iterations.set(iteration);
++                // MultiPaper start - Only check for blocks on our server (or portals)
++                if (!MultiPaper.isRealPlayer(this) && MultiPaper.isChunkExternal(this.level.getChunkAt(blockIntersection))) {
++                    return false;
++                }
++                // MultiPaper end - Only check for blocks on our server (or portals)
+                 BlockState state = this.level().getBlockState(blockIntersection);
+                 if (state.isAir()) {
+                     if (debugEntityBlockIntersections) {
+@@ -5097,6 +5106,19 @@ public abstract class Entity
+         return new ClientboundAddEntityPacket(this, serverEntity);
+     }
+ 
++    public boolean isFake() {
++        return this.fake;
++    }
++
++    public void setFake() {
++        if (this instanceof net.minecraft.server.level.ServerPlayer player
++            && player.level() instanceof net.minecraft.server.level.ServerLevel level
++            && level.getServer().getPlayerList().getPlayer(player.getUUID()) == player) {
++            throw new IllegalStateException("Online player cannot be set as a fake entity");
++        }
++        this.fake = true;
++    }
++
+     public EntityDimensions getDimensions(final Pose pose) {
+         return this.type.getDimensions();
+     }
+@@ -5229,4 +5251,12 @@ public final void setPosRaw(double x, double y, double z, boolean forceBoundingBoxUpdate) {
+         if (!checkPosition(this, x, y, z)) {
+             return;
+         }
++        int targetX = Mth.floor(x);
++        int targetY = Mth.floor(y);
++        int targetZ = Mth.floor(z);
++        BlockPos multiPaperPreviousBlockPosition = this.blockPosition;
++        boolean multiPaperChunkMove = (targetX >> 4) != this.chunkPosition.x() || (targetZ >> 4) != this.chunkPosition.z();
+         // Paper end - Block invalid positions and bounding box
+@@ -5359,1 +5389,4 @@ public final void setPosRaw(double x, double y, double z, boolean forceBoundingBoxUpdate) {
+             this.levelCallback.onMove();
++            if (multiPaperChunkMove) {
++                puregero.multipaper.MultiPaperEntitiesHandler.onChunkMove(this, new BlockPos(targetX, targetY, targetZ), multiPaperPreviousBlockPosition);
++            }
+@@ -5390,3 +5423,4 @@ public final void setRemoved(final Entity.RemovalReason reason, org.bukkit.event.entity.EntityRemoveEvent.@Nullable Cause cause) {
+         }
+         // Paper end - rewrite chunk system
++        puregero.multipaper.MultiPaperEntitiesHandler.onEntityRemove(this, reason); // MultiPaper
+         org.bukkit.craftbukkit.event.CraftEventFactory.callEntityRemoveEvent(this, cause); // CraftBukkit

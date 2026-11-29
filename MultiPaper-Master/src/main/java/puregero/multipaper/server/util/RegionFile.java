@@ -65,7 +65,6 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.zip.*;
 
@@ -89,6 +88,9 @@ public class RegionFile {
     private int sizeDelta;
     private long lastModified = 0;
     private CompletableFuture<?> lastTaskInQueue = CompletableFuture.completedFuture(null);
+    private boolean slowTaskWarningScheduled;
+    private boolean closing;
+    private boolean closed;
 
     public RegionFile(File path) {
         offsets = new int[SECTOR_INTS];
@@ -159,13 +161,30 @@ public class RegionFile {
      * pool isn't full of tasks that are waiting upon a single RegionFile.
      * @param task The task to execute
      */
-    public <T> CompletableFuture<T> submitTask(Function<RegionFile, T> task) {
-        CompletableFuture<T> future = lastTaskInQueue.orTimeout(15, TimeUnit.SECONDS).exceptionally(e -> {
-            if (e instanceof TimeoutException || e.getCause() instanceof TimeoutException) {
-                e.printStackTrace();
-            }
-            return null;
-        }).thenApplyAsync((value) -> task.apply(this));
+    public synchronized <T> CompletableFuture<T> submitTask(Function<RegionFile, T> task) {
+        return submitTask(task, 15, TimeUnit.SECONDS);
+    }
+
+    /** The warning delay is diagnostic only; it must never release later I/O early. */
+    synchronized <T> CompletableFuture<T> submitTask(Function<RegionFile, T> task, long warningAfter, TimeUnit warningUnit) {
+        if (closing || closed) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Region file is closing: " + directory));
+        }
+        CompletableFuture<?> previous = lastTaskInQueue;
+        CompletableFuture<T> future = previous.handle((ignored, failure) -> null)
+                .thenApplyAsync(ignored -> task.apply(this));
+        if (!previous.isDone() && !slowTaskWarningScheduled) {
+            slowTaskWarningScheduled = true;
+            CompletableFuture.delayedExecutor(warningAfter, warningUnit).execute(() -> {
+                if (!future.isDone()) {
+                    System.err.println("RegionFile task remains queued or active after " + warningAfter + " " + warningUnit
+                            + " for " + directory + "; later operations remain ordered behind it");
+                }
+                synchronized (RegionFile.this) {
+                    slowTaskWarningScheduled = false;
+                }
+            });
+        }
         lastTaskInQueue = future;
         return future;
     }
@@ -236,7 +255,11 @@ public class RegionFile {
     }
 
     public synchronized void putDeflatedBytes(int x, int z, byte[] b) {
-        write(x, z, b, b.length);
+        try {
+            write(x, z, b, b.length);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to write chunk " + x + "," + z + " to " + directory, e);
+        }
     }
 
     /*
@@ -316,89 +339,98 @@ public class RegionFile {
             this.z = z;
         }
 
-        public void close() {
+        public void close() throws IOException {
             RegionFile.this.write(x, z, buf, count);
         }
     }
 
     /* write a chunk at (x,z) with length bytes of data to disk */
-    protected synchronized void write(int x, int z, byte[] data, int length) {        
-        try {
-            if (length == 0) {
-                clear(x, z);
-                return;
-            }
-            
-            int offset = getOffset(x, z);
-            int sectorNumber = offset >>> 8;
-            int sectorsAllocated = offset & 0xFF;
-            int sectorsNeeded = (length + CHUNK_HEADER_SIZE) / SECTOR_BYTES + 1;
-            boolean externalFile = false;
-
-            // maximum chunk size is 1MB
-            if (sectorsNeeded >= 256) {
-                externalFile = true;
-                sectorsNeeded = 1;
-            }
-
-            if (sectorNumber != 0 && sectorsAllocated == sectorsNeeded) {
-                /* we can simply overwrite the old sectors */
-                write(x, z, sectorNumber, data, length, externalFile);
-            } else {
-                /* we need to allocate new sectors */
-
-                /* mark the sectors previously used for this chunk as free */
-                for (int i = 0; i < sectorsAllocated; ++i) {
-                    sectorFree.set(sectorNumber + i, true);
-                }
-
-                /* scan for a free space large enough to store this chunk */
-                int runStart = sectorFree.indexOf(true);
-                int runLength = 0;
-                if (runStart != -1) {
-                    for (int i = runStart; i < sectorFree.size(); ++i) {
-                        if (runLength != 0) {
-                            if (sectorFree.get(i)) runLength++;
-                            else runLength = 0;
-                        } else if (sectorFree.get(i)) {
-                            runStart = i;
-                            runLength = 1;
-                        }
-                        if (runLength >= sectorsNeeded) {
-                            break;
-                        }
-                    }
-                }
-
-                if (runLength >= sectorsNeeded) {
-                    /* we found a free space large enough */
-                    sectorNumber = runStart;
-                    setOffset(x, z, (sectorNumber << 8) | sectorsNeeded);
-                    for (int i = 0; i < sectorsNeeded; ++i) {
-                        sectorFree.set(sectorNumber + i, false);
-                    }
-                    write(x, z, sectorNumber, data, length, externalFile);
-                } else {
-                    /*
-                     * no free space large enough found -- we need to grow the
-                     * file
-                     */
-                    file.seek(file.length());
-                    sectorNumber = sectorFree.size();
-                    for (int i = 0; i < sectorsNeeded; ++i) {
-                        file.write(emptySector);
-                        sectorFree.add(false);
-                    }
-                    sizeDelta += SECTOR_BYTES * sectorsNeeded;
-
-                    write(x, z, sectorNumber, data, length, externalFile);
-                    setOffset(x, z, (sectorNumber << 8) | sectorsNeeded);
-                }
-            }
-            setTimestamp(x, z, (int) (System.currentTimeMillis() / 1000L));
-        } catch (IOException e) {
-            e.printStackTrace();
+    protected synchronized void write(int x, int z, byte[] data, int length) throws IOException {
+        if (length == 0) {
+            clear(x, z);
+            return;
         }
+
+        int offset = getOffset(x, z);
+        int sectorNumber = offset >>> 8;
+        int sectorsAllocated = offset & 0xFF;
+        int sectorsNeeded = (length + CHUNK_HEADER_SIZE) / SECTOR_BYTES + 1;
+        boolean externalFile = false;
+
+        // maximum chunk size is 1MB
+        if (sectorsNeeded >= 256) {
+            externalFile = true;
+            sectorsNeeded = 1;
+        }
+
+        // Keep the acknowledged chunk intact until its replacement has been
+        // fully written and the new offset has been published.
+        int oldSectorNumber = sectorNumber;
+        int oldSectorsAllocated = sectorsAllocated;
+        int runStart = sectorFree.indexOf(true);
+        int runLength = 0;
+        if (runStart != -1) {
+            for (int i = runStart; i < sectorFree.size(); ++i) {
+                if (sectorFree.get(i)) {
+                    runLength++;
+                } else {
+                    runLength = 0;
+                    runStart = i + 1;
+                }
+                if (runLength >= sectorsNeeded) {
+                    break;
+                }
+            }
+        }
+
+        if (runLength >= sectorsNeeded) {
+            sectorNumber = runStart;
+            for (int i = 0; i < sectorsNeeded; ++i) {
+                sectorFree.set(sectorNumber + i, false);
+            }
+        } else {
+            file.seek(file.length());
+            sectorNumber = sectorFree.size();
+            for (int i = 0; i < sectorsNeeded; ++i) {
+                file.write(emptySector);
+                sectorFree.add(false);
+            }
+            sizeDelta += SECTOR_BYTES * sectorsNeeded;
+        }
+
+        try {
+            write(x, z, sectorNumber, data, length, externalFile);
+        } catch (IOException e) {
+            // The old offset still owns its sectors. Return the failed
+            // replacement allocation so later writes can reuse it.
+            for (int i = 0; i < sectorsNeeded; ++i) {
+                sectorFree.set(sectorNumber + i, true);
+            }
+            throw e;
+        }
+        afterChunkPayloadWrittenBeforeOffsetPublished(x, z);
+        setOffset(x, z, (sectorNumber << 8) | sectorsNeeded);
+        afterChunkOffsetPublished(x, z);
+        if (!externalFile) {
+            try {
+                Files.deleteIfExists(getExternalChunkPath(x, z));
+            } catch (IOException e) {
+                // The in-region data is already committed. A stale sidecar is
+                // harmless because the published header no longer references it.
+                e.printStackTrace();
+            }
+        }
+        for (int i = 0; i < oldSectorsAllocated; ++i) {
+            sectorFree.set(oldSectorNumber + i, true);
+        }
+        setTimestamp(x, z, (int) (System.currentTimeMillis() / 1000L));
+    }
+
+    /** Cut-point hooks for package-local persistence tests. */
+    void afterChunkPayloadWrittenBeforeOffsetPublished(int x, int z) {
+    }
+
+    void afterChunkOffsetPublished(int x, int z) {
     }
 
     private Path getExternalChunkPath(int x, int z) {
@@ -433,7 +465,6 @@ public class RegionFile {
         file.writeInt(length + 1); // chunk length
         file.writeByte(VERSION_DEFLATE); // chunk version number
         file.write(data, 0, length); // chunk data
-        Files.deleteIfExists(getExternalChunkPath(x, z));
     }
 
     private int getOffset(int x, int z) {
@@ -445,9 +476,10 @@ public class RegionFile {
     }
 
     private void setOffset(int x, int z, int offset) throws IOException {
-        offsets[(x & 31) + (z & 31) * 32] = offset;
-        file.seek(((x & 31) + (z & 31) * 32) * 4);
+        int index = (x & 31) + (z & 31) * 32;
+        file.seek(index * 4);
         file.writeInt(offset);
+        offsets[index] = offset;
     }
 
     private void setTimestamp(int x, int z, int value) throws IOException {
@@ -457,11 +489,23 @@ public class RegionFile {
     }
 
     public void close() throws IOException {
-        while (!lastTaskInQueue.isDone()) {
-            lastTaskInQueue.join();
-        }
+        CompletableFuture<?> pending;
         synchronized (this) {
+            if (closed) {
+                return;
+            }
+            closing = true;
+            pending = lastTaskInQueue;
+        }
+
+        pending.handle((ignored, failure) -> null).join();
+
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
             file.close();
+            closed = true;
         }
     }
 }

@@ -12,14 +12,28 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public class ChunkSubscriptionManager {
 
+    public enum ChunkWriteRejection {
+        NONE,
+        ACTIVE_OWNER_MISMATCH,
+        NO_ACTIVE_OWNER_PREVIOUS_OWNER_RECORDED
+    }
+
+    public record ChunkWriteDecision(ChunkWriteRejection rejection, String requester,
+                                     String activeOwner, String previousOwner) { }
+
     private static final Queue<List<ServerConnection>> objectPool = new LinkedList<>();
 
     // Index 0 in the list is the current chunk owning it
     private static final Map<ChunkKey, List<ServerConnection>> chunkLocks = new ConcurrentHashMap<>();
     private static final Map<ChunkKey, List<ServerConnection>> chunkSubscribers = new ConcurrentHashMap<>();
+    // Remember chunks that have had an owner. Even with no subscribers, a delayed
+    // write from a connected former owner must not be mistaken for first-write bootstrap.
+    private static final Map<ChunkKey, ServerConnection> previousOwners = new ConcurrentHashMap<>();
 
-    private static final Map<ServerConnection, Set<ChunkKey>> lockedChunks = new HashMap<>();
-    private static final Map<ServerConnection, Set<ChunkKey>> subscribedChunks = new HashMap<>();
+    // Different server connections process messages on different Netty event loops, so
+    // ownership and subscription bookkeeping must support concurrent per-connection updates.
+    private static final Map<ServerConnection, Set<ChunkKey>> lockedChunks = new ConcurrentHashMap<>();
+    private static final Map<ServerConnection, Set<ChunkKey>> subscribedChunks = new ConcurrentHashMap<>();
 
     public static ServerConnection getOwner(String world, int cx, int cz) {
         ChunkKey key = new ChunkKey(world, cx, cz);
@@ -30,6 +44,42 @@ public class ChunkSubscriptionManager {
             }
         }
         return null;
+    }
+
+    /**
+     * Runs the storage enqueue while ownership cannot change. First-write bootstrap is
+     * allowed only for chunks that have never had an owner; a previously owned chunk
+     * must be claimed again before any backend can replace its Master snapshot.
+     */
+    public static Optional<ChunkWriteDecision> runIfOwnerOrUnowned(
+            ServerConnection connection, String world, int cx, int cz, Runnable action) {
+        ChunkKey key = new ChunkKey(world, cx, cz);
+        synchronized (ChunkLock.getChunkLock(key)) {
+            List<ServerConnection> serverConnections = chunkLocks.get(key);
+            ServerConnection activeOwner = serverConnections != null && !serverConnections.isEmpty()
+                    ? serverConnections.get(0) : null;
+            ServerConnection previousOwner = previousOwners.get(key);
+            ChunkWriteRejection rejection = classifyChunkWrite(activeOwner != null, activeOwner == connection,
+                    previousOwner != null);
+            if (rejection != ChunkWriteRejection.NONE) {
+                return Optional.of(new ChunkWriteDecision(rejection, connection.getBungeeCordName(),
+                        activeOwner == null ? "" : activeOwner.getBungeeCordName(),
+                        previousOwner == null ? "" : previousOwner.getBungeeCordName()));
+            }
+            action.run();
+            return Optional.empty();
+        }
+    }
+
+    static ChunkWriteRejection classifyChunkWrite(boolean hasActiveOwner, boolean requesterIsActiveOwner,
+                                                   boolean hasPreviousOwner) {
+        if (hasActiveOwner && !requesterIsActiveOwner) {
+            return ChunkWriteRejection.ACTIVE_OWNER_MISMATCH;
+        }
+        if (!hasActiveOwner && hasPreviousOwner) {
+            return ChunkWriteRejection.NO_ACTIVE_OWNER_PREVIOUS_OWNER_RECORDED;
+        }
+        return ChunkWriteRejection.NONE;
     }
 
     public static ServerConnection getOwnerOrSubscriber(String world, int cx, int cz) {
@@ -79,6 +129,7 @@ public class ChunkSubscriptionManager {
 
                 lockedChunks.computeIfAbsent(serverConnection, k -> ConcurrentHashMap.newKeySet()).add(key);
 
+
                 if (serverConnections.size() == 1 || force) {
                     if (chunkSubscribers.get(key) != null) {
                         updateOwner(serverConnections.get(0), chunkSubscribers.get(key), key.world, key.x, key.z);
@@ -86,7 +137,53 @@ public class ChunkSubscriptionManager {
                 }
             }
 
+            // A queued/non-forced locker does not become the owner. Track the connection
+            // that will be responsible for the current authoritative chunk image.
+            previousOwners.put(key, serverConnections.get(0));
+
             return serverConnections.get(0);
+        }
+    }
+
+    /**
+     * Atomically force-claims a requested set only when none of its chunks is
+     * actively owned by another backend. Forced ownership is not a save handoff:
+     * the current owner may still have newer chunk NBT that has not reached Master.
+     */
+    public static boolean forceLockIfNoOtherOwner(ServerConnection connection, ChunkKey[] requested) {
+        int[] lockIndexes = Arrays.stream(requested)
+                .mapToInt(ChunkLock::getChunkLockIndex)
+                .distinct()
+                .sorted()
+                .toArray();
+        return withChunkLocks(lockIndexes, 0, () -> {
+            for (ChunkKey key : requested) {
+                // Save announcements and ownership changes share this chunk lock.
+                // Recheck the write barrier here, after the caller's asynchronous
+                // wait, so a late announcement cannot slip between the empty check
+                // and promotion of an owner that would cause its final write to be
+                // rejected as a stale former-owner snapshot.
+                if (ChunkLockManager.hasPendingWrites(key.world, key.x, key.z)) {
+                    return false;
+                }
+                List<ServerConnection> owners = chunkLocks.get(key);
+                if (owners != null && !owners.isEmpty() && owners.get(0) != connection) {
+                    return false;
+                }
+            }
+            for (ChunkKey key : requested) {
+                lock(connection, key.world, key.x, key.z, true);
+            }
+            return true;
+        });
+    }
+
+    private static boolean withChunkLocks(int[] indexes, int index, java.util.function.BooleanSupplier action) {
+        if (index == indexes.length) {
+            return action.getAsBoolean();
+        }
+        synchronized (ChunkLock.getChunkLock(indexes[index])) {
+            return withChunkLocks(indexes, index + 1, action);
         }
     }
 
@@ -118,6 +215,10 @@ public class ChunkSubscriptionManager {
                     synchronized (objectPool) {
                         objectPool.add(serverConnections);
                     }
+                } else {
+                    // Ownership may have moved to a queued backend; retain its identity
+                    // if the current owner disconnects before the next unlock.
+                    previousOwners.put(key, serverConnections.get(0));
                 }
             }
 
@@ -234,9 +335,22 @@ public class ChunkSubscriptionManager {
         if (subscribedChunks != null) {
             subscribedChunks.forEach(chunk -> unsubscribe(serverConnection, chunk));
         }
+
+        // A disconnected backend cannot send any more delayed snapshots. Retire only
+        // tombstones still attributed to it; a newer owner may already have replaced one.
+        for (Map.Entry<ChunkKey, ServerConnection> entry : previousOwners.entrySet()) {
+            ChunkKey key = entry.getKey();
+            synchronized (ChunkLock.getChunkLock(key)) {
+                previousOwners.remove(key, serverConnection);
+            }
+        }
     }
 
     public static List<ServerConnection> getSubscribers(String world, int cx, int cz) {
-        return chunkSubscribers.getOrDefault(new ChunkKey(world, cx, cz), Collections.emptyList());
+        ChunkKey key = new ChunkKey(world, cx, cz);
+        synchronized (ChunkLock.getChunkLock(key)) {
+            List<ServerConnection> subscribers = chunkSubscribers.get(key);
+            return subscribers == null ? Collections.emptyList() : List.copyOf(subscribers);
+        }
     }
 }

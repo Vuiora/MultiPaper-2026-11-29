@@ -19,6 +19,8 @@ public abstract class MasterBoundMessageHandler extends MessageHandler<MasterBou
 
     public abstract void handle(ChunkChangedStatusMessage message);
 
+    public abstract void handle(CommitPlayerDataTransactionMessage message);
+
     public abstract void handle(DownloadFileMessage message);
 
     public abstract void handle(ForceReadChunkMessage message);
@@ -28,6 +30,7 @@ public abstract class MasterBoundMessageHandler extends MessageHandler<MasterBou
     public abstract void handle(PlayerConnectMessage message);
 
     public abstract void handle(PlayerDisconnectMessage message);
+    public abstract void handle(RegisterPlayerSessionMessage message);
 
     public abstract void handle(ReadAdvancementMessage message);
 
@@ -92,6 +95,8 @@ public abstract class MasterBoundMessageHandler extends MessageHandler<MasterBou
     public abstract void handle(WriteTickTimeMessage message);
 
     public abstract void handle(WriteUidMessage message);
+
+    public abstract void handle(PersistContainerTransactionMessage message);
 
     public abstract void handle(RequestEntityIdBlock message);
 }
