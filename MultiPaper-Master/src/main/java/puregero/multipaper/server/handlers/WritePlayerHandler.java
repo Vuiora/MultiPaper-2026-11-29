@@ -32,6 +32,7 @@ public class WritePlayerHandler {
                 connection.sendReply(new BooleanMessageReply(true), message);
             } catch (IOException e) {
                 e.printStackTrace();
+                connection.sendReply(new BooleanMessageReply(false), message);
             }
         });
     }

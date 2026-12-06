@@ -5,10 +5,11 @@
      ) throws IOException {
          if (compound == null) {
 +            // MultiPaper start - persist the deletion on the master instead of a local RegionFile
-+            puregero.multipaper.MultiPaper.writeRegionFileNBT(this.multiPaperWorldName(), this.multiPaperPathName(), chunkX, chunkZ, null);
              return new ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData(
                  compound, ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.DELETE,
-                 null, null
+-                null, null
++                null, null,
++                puregero.multipaper.MultiPaper.writeRegionFileNBTAsync(this.multiPaperWorldName(), this.multiPaperPathName(), chunkX, chunkZ, null)
              );
 +            // MultiPaper end - persist the deletion on the master instead of a local RegionFile
          }
@@ -17,7 +18,6 @@
 -        final RegionFile regionFile = this.getRegionFile(pos, true);
 +        // MultiPaper start - the master owns every region file, so compress and send it from here.
 +        // This runs on the compression executor, so it must not touch a local RegionFile.
-+        puregero.multipaper.MultiPaper.writeRegionFileNBT(this.multiPaperWorldName(), this.multiPaperPathName(), chunkX, chunkZ, compound);
  
 -        // note: not required to keep regionfile loaded after this call, as the write param takes a regionfile as input
 -        // (and, the regionfile parameter is unused for writing until the write call)
@@ -45,7 +45,8 @@
 -        return writeData;
 +        return new ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData(
 +            compound, ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.WRITE,
-+            null, null
++            null, null,
++            puregero.multipaper.MultiPaper.writeRegionFileNBTAsync(this.multiPaperWorldName(), this.multiPaperPathName(), chunkX, chunkZ, compound)
 +        );
 +        // MultiPaper end - the master owns every region file, so compress and send it from here.
      }
@@ -65,9 +66,9 @@
 -        }
 -
 -        writeData.write().run(this.getRegionFile(pos, true));
-+        // MultiPaper start - the write already went to the master in moonrise$startWrite
++        // MultiPaper start - the Moonrise task waits for the Master persistence future
 +        return;
-+        // MultiPaper end - the write already went to the master in moonrise$startWrite
++        // MultiPaper end - the Moonrise task waits for the Master persistence future
      }
  
      @Override
@@ -124,7 +125,7 @@
          try {
              // Paper start - Attempt to recalculate regionfile header if it is corrupt
              final CompoundTag ret = NbtIo.read(readData.input());
-@@ -332,7 +298,34 @@ public class RegionFileStorage implements AutoCloseable, ca.spottedleaf.moonrise
+@@ -332,7 +298,38 @@ public class RegionFileStorage implements AutoCloseable, ca.spottedleaf.moonrise
      }
      // Paper end
  
@@ -152,6 +153,10 @@
 +    private String multiPaperPathName() {
 +        return this.folder.getFileName().toString();
 +    }
++
++    public final java.util.concurrent.CompletableFuture<DataInputStream> multiPaperReadDataAsync(final int chunkX, final int chunkZ) {
++        return puregero.multipaper.MultiPaper.readRegionFileAsync(this.multiPaperWorldName(), this.multiPaperPathName(), chunkX, chunkZ);
++    }
 +    // MultiPaper end - shared world storage on the master
 +
      public @Nullable CompoundTag read(final ChunkPos pos) throws IOException {
@@ -159,7 +164,7 @@
          RegionFile region = this.getRegionFile(pos, false);
          if (region == null) {
              return null;
-@@ -379,6 +372,10 @@ public class RegionFileStorage implements AutoCloseable, ca.spottedleaf.moonrise
+@@ -379,6 +376,10 @@ public class RegionFileStorage implements AutoCloseable, ca.spottedleaf.moonrise
      }
  
      public void write(final ChunkPos pos, final @Nullable CompoundTag value) throws IOException {

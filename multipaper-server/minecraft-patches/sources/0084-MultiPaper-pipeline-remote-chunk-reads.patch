@@ -1,0 +1,179 @@
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+@@ -14,8 +14,9 @@
+ import ca.spottedleaf.moonrise.common.util.WorldUtil;
+ import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel;
+ import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
+ import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.NbtIo;
+ import net.minecraft.server.MinecraftServer;
+ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.world.level.chunk.storage.RegionFile;
+ import net.minecraft.world.level.chunk.storage.RegionFileStorage;
+@@ -962,9 +963,8 @@
+         private final InProgressRead inProgressRead;
+         private volatile InProgressWrite inProgressWrite;
+         private final ReferenceOpenHashSet<InProgressWrite> allPendingWrites = new ReferenceOpenHashSet<>();
+ 
+-        private RegionDataController.ReadData readData;
+         private RegionDataController.WriteData writeData;
+         private boolean failedWrite;
+ 
+         public ChunkIOTask(final ServerLevel world, final RegionDataController regionDataController,
+@@ -1095,80 +1095,52 @@
+                 // the readers will just use the in progress write, so the value in canRead is good to use without
+                 // further synchronisation.
+             }
+ 
+-            final boolean cancelledWrite;
+-            if (canRead[0]) {
+-                RegionDataController.ReadData readData = null;
+-                Throwable throwable = null;
+-
+-                try {
+-                    readData = this.regionDataController.readData(this.chunkX, this.chunkZ);
+-                } catch (final Throwable thr) {
+-                    throwable = thr;
+-                    LOGGER.error("Failed to read chunk data for task: " + this.toString(), thr);
+-                }
+-
+-                if (throwable != null) {
+-                    cancelledWrite = this.finishRead(null, throwable);
+-                } else {
+-                    switch (readData.result()) {
+-                        case NO_DATA:
+-                        case SYNC_READ: {
+-                            cancelledWrite = this.finishRead(readData.syncRead(), null);
+-                            break;
+-                        }
+-                        case HAS_DATA: {
+-                            this.readData = readData;
+-                            this.scheduleReadDecompress();
+-                            // read will handle write scheduling
+-                            return;
+-                        }
+-                        default: {
+-                            throw new IllegalStateException("Unknown state: " + readData.result());
+-                        }
+-                    }
+-                }
+-            } else {
+-                cancelledWrite = this.tryAbortWrite();
+-            }
+-
+-            if (!cancelledWrite) {
+-                this.scheduleWriteCompress();
+-            }
+-        }
+-
+-        private void scheduleReadDecompress() {
++            if (!canRead[0]) {
++                if (!this.tryAbortWrite()) {
++                    this.scheduleWriteCompress();
++                }
++                return;
++            }
++
++            // MultiPaper - release the region I/O worker while Master or the peer serves this read.
++            // The chunk task stays registered until the reply has been decoded and delivered.
++            final CompletableFuture<DataInputStream> response;
++            try {
++                response = this.regionDataController.getCache().multiPaperReadDataAsync(this.chunkX, this.chunkZ);
++            } catch (final Throwable failure) {
++                this.completeRemoteRead(null, failure);
++                return;
++            }
++            response.whenComplete(this::scheduleRemoteReadCompletion);
++        }
++
++        private void scheduleRemoteReadCompletion(final DataInputStream stream, final Throwable failure) {
+             final PrioritisedExecutor.PrioritisedTask task;
+             synchronized (this) {
+-                task = this.regionDataController.compressionExecutor.createTask(this::performReadDecompress, this.priority);
++                task = this.regionDataController.compressionExecutor.createTask(
++                    () -> this.completeRemoteRead(stream, failure), this.priority
++                );
+                 this.currentTask = task;
+             }
+             task.queue();
+         }
+ 
+-        private void performReadDecompress() {
+-            final RegionDataController.ReadData readData = this.readData;
+-            this.readData = null;
+-
++        private void completeRemoteRead(final DataInputStream stream, final Throwable failure) {
+             CompoundTag compoundTag = null;
+-            Throwable throwable = null;
+-
+-            try {
+-                compoundTag = this.regionDataController.finishRead(this.chunkX, this.chunkZ, readData);
+-            } catch (final Throwable thr) {
+-                throwable = thr;
+-                LOGGER.error("Failed to decompress chunk data for task: " + this.toString(), thr);
+-            }
+-
+-            if (throwable == null && compoundTag == null) {
+-                // need to re-try from the start
+-                this.scheduleReadIO();
+-                return;
+-            }
+-
+-            final boolean cancelledWrite = this.finishRead(compoundTag, throwable);
+-            if (!cancelledWrite) {
++            Throwable readFailure = failure;
++            if (readFailure == null && stream != null) {
++                try (stream) {
++                    compoundTag = NbtIo.read(stream);
++                } catch (final Throwable decodeFailure) {
++                    readFailure = decodeFailure;
++                }
++            }
++            if (readFailure != null) {
++                LOGGER.error("Failed to read chunk data for task: " + this, readFailure);
++            }
++            if (!this.finishRead(compoundTag, readFailure)) {
+                 this.scheduleWriteCompress();
+             }
+         }
+ 
+@@ -1268,8 +1240,23 @@
+                     LOGGER.error("Failed to write chunk data for task: " + this.toString(), thr);
+                 }
+             }
+ 
++            if (writeData != null && writeData.remotePersistence() != null) {
++                // MultiPaper - allow other chunks to be written while this write awaits Master.
++                // Keep the task registered so flush and the next write for this chunk wait for the reply.
++                writeData.remotePersistence().whenComplete((ignored, failure) -> {
++                    final Throwable cause = failure instanceof CompletionException ? failure.getCause() : failure;
++                    if (cause != null) {
++                        LOGGER.error("Failed to write chunk data for task: " + this, cause);
++                    }
++                    if (!this.tryCompleteWrite(inProgressWrite, cause instanceof IOException)) {
++                        this.scheduleWriteCompress();
++                    }
++                });
++                return;
++            }
++
+             if (writeData == null) {
+                 // null if a throwable was encountered
+ 
+                 // we cannot continue to the I/O stage here, so try to complete
+@@ -1535,9 +1522,14 @@
+         }
+ 
+         public abstract RegionFileStorage getCache();
+ 
+-        public static record WriteData(CompoundTag input, WriteResult result, DataOutputStream output, IORunnable write) {
++        public static record WriteData(CompoundTag input, WriteResult result, DataOutputStream output, IORunnable write,
++                                       CompletableFuture<Void> remotePersistence) {
++            public WriteData(CompoundTag input, WriteResult result, DataOutputStream output, IORunnable write) {
++                this(input, result, output, write, null);
++            }
++
+             public static enum WriteResult {
+                 WRITE,
+                 DELETE;
+             }

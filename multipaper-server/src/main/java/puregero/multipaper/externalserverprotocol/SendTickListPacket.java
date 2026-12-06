@@ -1,5 +1,6 @@
 package puregero.multipaper.externalserverprotocol;
 
+import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder;
 import com.mojang.serialization.Codec;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
@@ -8,6 +9,7 @@ import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkAccess;
@@ -38,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BinaryOperator;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
@@ -49,6 +52,8 @@ public class SendTickListPacket extends ExternalServerPacket {
     private static final long TEST_HANDOFF_SEND_DELAY_MILLIS = Long.getLong("multipaper.test.tickHandoffSendDelayMillis", 0L);
     private static final Codec<List<SavedTick<net.minecraft.world.level.block.Block>>> BLOCK_TICKS_CODEC = SavedTick.codec(BuiltInRegistries.BLOCK.byNameCodec()).listOf();
     private static final Codec<List<SavedTick<Fluid>>> FLUID_TICKS_CODEC = SavedTick.codec(BuiltInRegistries.FLUID.byNameCodec()).listOf();
+    // The server thread owns the recovery tokens and replay state.
+    private static final Map<ChunkLocation, Recovery> RECOVERING_TICKS = new HashMap<>();
     private static final Map<ChunkLocation, List<DeferredSnapshot>> DEFERRED_TICK_LISTS = new HashMap<>();
 
     private final String world;
@@ -130,6 +135,8 @@ public class SendTickListPacket extends ExternalServerPacket {
                 }
                 persistJournal(location, deferred);
                 DEFERRED_TICK_LISTS.put(location, deferred);
+                // The new durable journal subsumes any older recovery read still in flight.
+                RECOVERING_TICKS.remove(location);
                 // The sender may discard its copy only after the receiver's recovery journal is on Master storage.
                 acknowledge(connection);
                 replayIfAvailable(location);
@@ -139,18 +146,65 @@ public class SendTickListPacket extends ExternalServerPacket {
         });
     }
 
-    /** Load a chunk's durable handoff journal when Master assigns ownership to this backend. */
-    public static void recoverChunk(String world, int cx, int cz) {
-        MultiPaper.runSync(() -> {
-            try {
-                ChunkLocation location = new ChunkLocation(world, cx, cz);
-                List<DeferredSnapshot> deferred = loadJournal(location);
-                if (!deferred.isEmpty()) DEFERRED_TICK_LISTS.put(location, deferred);
-                replayIfAvailable(location);
-            } catch (Exception e) {
-                LOGGER.error("Could not recover scheduled tick handoff for " + world + "," + cx + "," + cz, e);
+    /** Begin recovery on the server thread after acquiring the chunk. */
+    public static void recoverChunk(String world, int cx, int cz, NewChunkHolder holder) {
+        ChunkLocation location = new ChunkLocation(world, cx, cz);
+        Recovery recovery = new Recovery(holder);
+        RECOVERING_TICKS.put(location, recovery);
+        requestJournal(location, recovery);
+    }
+
+    private static boolean isCurrentRecovery(ChunkLocation location, Recovery recovery) {
+        if (RECOVERING_TICKS.get(location) != recovery) {
+            return false;
+        }
+        if (MinecraftServer.getServer().hasStopped()
+                || MultiPaper.getChunkHolder(location.world, location.cx, location.cz) != recovery.holder
+                || !MultiPaper.isChunkLocal(recovery.holder)) {
+            RECOVERING_TICKS.remove(location);
+            return false;
+        }
+        return true;
+    }
+
+    private static void requestJournal(ChunkLocation location, Recovery recovery) {
+        if (!isCurrentRecovery(location, recovery)) {
+            return;
+        }
+        try {
+            MultiPaper.tryReadDataAsync(journalPath(location)).whenComplete((bytes, failure) ->
+                    MultiPaper.runSync(() -> finishRecovery(location, recovery, bytes, failure)));
+        } catch (IOException | RuntimeException failure) {
+            finishRecovery(location, recovery, null, failure);
+        }
+    }
+
+    private static void finishRecovery(ChunkLocation location, Recovery recovery, byte[] bytes, Throwable failure) {
+        if (!isCurrentRecovery(location, recovery)) {
+            return;
+        }
+        List<DeferredSnapshot> deferred;
+        try {
+            if (failure != null) {
+                throw new IOException("Master did not return the scheduled tick journal", failure);
             }
-        });
+            deferred = decodeJournal(bytes);
+        } catch (IOException | RuntimeException error) {
+            if (!recovery.reportedFailure) {
+                LOGGER.error("Could not recover scheduled tick handoff for " + location + "; will retry", error);
+                recovery.reportedFailure = true;
+            }
+            CompletableFuture.delayedExecutor(1, TimeUnit.SECONDS).execute(
+                    () -> MultiPaper.runSync(() -> requestJournal(location, recovery)));
+            return;
+        }
+        RECOVERING_TICKS.remove(location);
+        if (deferred.isEmpty()) {
+            DEFERRED_TICK_LISTS.remove(location);
+        } else {
+            DEFERRED_TICK_LISTS.put(location, deferred);
+            replayIfAvailable(location);
+        }
     }
 
     public static void tickDeferred() {
@@ -171,7 +225,11 @@ public class SendTickListPacket extends ExternalServerPacket {
      * the replayed queue is durably stored with the chunk on Master.
      */
     public static boolean isAwaitingDurableApply(String world, int cx, int cz) {
-        List<DeferredSnapshot> deferred = DEFERRED_TICK_LISTS.get(new ChunkLocation(world, cx, cz));
+        ChunkLocation location = new ChunkLocation(world, cx, cz);
+        if (RECOVERING_TICKS.containsKey(location)) {
+            return true;
+        }
+        List<DeferredSnapshot> deferred = DEFERRED_TICK_LISTS.get(location);
         return deferred != null && deferred.stream().anyMatch(snapshot -> !snapshot.applied && !snapshot.complete);
     }
 
@@ -180,6 +238,9 @@ public class SendTickListPacket extends ExternalServerPacket {
     }
 
     private static void replayIfAvailable(ChunkLocation location) {
+        if (RECOVERING_TICKS.containsKey(location)) {
+            return;
+        }
         CraftWorld bukkitWorld = (CraftWorld) Bukkit.getWorld(location.world);
         ServerLevel level = bukkitWorld == null ? null : bukkitWorld.getHandle();
         ChunkAccess chunk = MultiPaper.getChunkAccess(location.world, location.cx, location.cz);
@@ -229,7 +290,10 @@ public class SendTickListPacket extends ExternalServerPacket {
     }
 
     private static List<DeferredSnapshot> loadJournal(ChunkLocation location) throws IOException {
-        byte[] data = MultiPaper.readData(journalPath(location));
+        return decodeJournal(MultiPaper.readData(journalPath(location)));
+    }
+
+    private static List<DeferredSnapshot> decodeJournal(byte[] data) throws IOException {
         if (data.length == 0) return new ArrayList<>();
         CompoundTag journal = NbtIo.readCompressed(new ByteArrayInputStream(data), NbtAccounter.unlimitedHeap());
         List<DeferredSnapshot> snapshots = new ArrayList<>();
@@ -461,6 +525,15 @@ public class SendTickListPacket extends ExternalServerPacket {
     }
 
     private record ChunkLocation(String world, int cx, int cz) { }
+
+    private static final class Recovery {
+        private final NewChunkHolder holder;
+        private boolean reportedFailure;
+
+        private Recovery(NewChunkHolder holder) {
+            this.holder = holder;
+        }
+    }
     private static final class DeferredSnapshot {
         private final String transferId;
         private CompoundTag ticks;

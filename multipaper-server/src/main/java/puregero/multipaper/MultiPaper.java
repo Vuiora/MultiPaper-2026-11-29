@@ -58,6 +58,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -177,6 +178,10 @@ public class MultiPaper {
     }
 
     public static void sendPlayerDisconnect(ServerPlayer player) {
+        if (!player.hasRegisteredOnMaster) {
+            return;
+        }
+        player.hasRegisteredOnMaster = false;
         getConnection().retirePlayerSession(player.getUUID(), PlayerSyncSession.getSessionId(player));
         getConnection().send(new PlayerDisconnectMessage(player.getUUID()));
     }
@@ -253,6 +258,7 @@ public class MultiPaper {
             broadcastPacketToExternalServers(player, new PlayerRemovePacket(player));
         }
         if (MultiPaper.isRealPlayer(player)) {
+            // PlayerList calls this after sending the final player snapshot to the Master.
             sendPlayerDisconnect(player);
         }
     }
@@ -431,31 +437,43 @@ public class MultiPaper {
     }
 
     public static void writeRegionFile(String world, String path, int cx, int cz, byte[] bytes, boolean isTransientEntities) throws IOException {
-        if (bytes.length > 0) {
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            DeflaterOutputStream deflateOut = new DeflaterOutputStream(baos);
-            deflateOut.write(bytes);
-            deflateOut.close();
-            bytes = baos.toByteArray();
-        }
-
-        // RegionFileStorage calls this from Moonrise's asynchronous compression/write worker. Wait for
-        // the Master's persistence reply so the chunk save is not reported complete before it is stored.
         try {
-            BooleanMessageReply reply = getConnection()
-                    .sendAndAwaitReply(new WriteChunkMessage(world, path, cx, cz, bytes, isTransientEntities), BooleanMessageReply.class)
-                    .get();
-            if (!reply.result) {
-                throw new IOException("Master rejected persistence of " + path + " chunk " + cx + "," + cz + " in world " + world);
-            }
+            writeRegionFileAsync(world, path, cx, cz, bytes, isTransientEntities).get();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted while persisting " + path + " chunk " + cx + "," + cz + " in world " + world, e);
         } catch (ExecutionException e) {
-            throw new IOException("Could not confirm persistence of " + path + " chunk " + cx + "," + cz + " in world " + world, e);
+            if (e.getCause() instanceof IOException failure) {
+                throw failure;
+            }
+            throw new IOException("Could not confirm persistence of " + path + " chunk " + cx + "," + cz + " in world " + world, e.getCause());
         }
     }
- 
+
+    private static CompletableFuture<Void> writeRegionFileAsync(String world, String path, int cx, int cz, byte[] bytes,
+                                                                boolean isTransientEntities) throws IOException {
+        if (bytes.length > 0) {
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            try (DeflaterOutputStream compressed = new DeflaterOutputStream(buffer)) {
+                compressed.write(bytes);
+            }
+            bytes = buffer.toByteArray();
+        }
+
+        return getConnection().sendAndAwaitReply(new WriteChunkMessage(world, path, cx, cz, bytes, isTransientEntities),
+                BooleanMessageReply.class).handle((reply, error) -> {
+            if (error != null) {
+                throw new CompletionException(new IOException("Could not confirm persistence of " + path + " chunk "
+                        + cx + "," + cz + " in world " + world, error));
+            }
+            if (!reply.result) {
+                throw new CompletionException(new IOException("Master rejected persistence of " + path + " chunk "
+                        + cx + "," + cz + " in world " + world));
+            }
+            return null;
+        });
+    }
+
     public static CompoundTag readRegionFileNBT(File path, ChunkPos chunkPos) throws IOException {
         return readRegionFileNBT(getWorld(path), path.getName(), chunkPos.x(), chunkPos.z());
     }
@@ -480,6 +498,12 @@ public class MultiPaper {
 
     public static void writeRegionFileNBT(String world, String path, int cx, int cz, CompoundTag compoundTag) throws IOException {
         writeRegionFile(world, path, cx, cz, nbtToBytes(compoundTag), compoundTag != null && compoundTag.contains("multipaper.transient"));
+    }
+
+    public static CompletableFuture<Void> writeRegionFileNBTAsync(String world, String path, int cx, int cz,
+                                                                  CompoundTag compoundTag) throws IOException {
+        return writeRegionFileAsync(world, path, cx, cz, nbtToBytes(compoundTag),
+                compoundTag != null && compoundTag.contains("multipaper.transient"));
     }
 
     public static CompoundTag readLevel(String world) throws IOException {
@@ -521,7 +545,11 @@ public class MultiPaper {
     public static void writePlayer(String world, String uuid, CompoundTag compoundTag) throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         NbtIo.writeCompressed(compoundTag, buffer);
-        getConnection().send(new WritePlayerMessage(world, uuid, buffer.toByteArray()), message -> { /* do nothing */ });
+        getConnection().send(new WritePlayerMessage(world, uuid, buffer.toByteArray()), reply -> {
+            if (!(reply instanceof BooleanMessageReply result) || !result.result) {
+                LOGGER.error("Master rejected saving player {} in world {}", uuid, world);
+            }
+        });
     }
 
     public static String readAdvancements(String world, String uuid) {
@@ -579,6 +607,18 @@ public class MultiPaper {
         }
 
         return getConnection().sendAndAwaitReply(new ReadDataMessage(sharedPath), DataMessageReply.class).thenApply(message -> message.data).join();
+    }
+
+    /** Request shared data without waiting for a Master connection on the server thread. */
+    public static CompletableFuture<byte[]> tryReadDataAsync(String path) throws IOException {
+        String sharedPath = SharedDataPath.fromLocalPath(path);
+        MultiPaperConnection master = getConnection();
+        byte[] cached = master.dataCache.remove(sharedPath);
+        if (cached != null) {
+            return CompletableFuture.completedFuture(cached);
+        }
+        return master.trySendAndAwaitReply(new ReadDataMessage(sharedPath), DataMessageReply.class)
+                .thenApply(reply -> reply.data);
     }
 
     public static void writeData(String path, CompoundTag compoundTag) throws IOException {

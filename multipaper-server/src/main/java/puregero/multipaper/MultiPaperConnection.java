@@ -486,8 +486,12 @@ public class MultiPaperConnection extends ServerBoundMessageHandler {
             if (server != null && server.isMe()) {
                 // Wait a bit for extra data to arrive before ticking the chunk
                 newChunkHolder.externalOwner = null;
-                MultiPaper.runSync(() -> newChunkHolder.externalOwner = server);
-                SendTickListPacket.recoverChunk(message.world, message.cx, message.cz);
+                MultiPaper.runSync(() -> {
+                    if (MultiPaper.getChunkHolder(message.world, message.cx, message.cz) == newChunkHolder) {
+                        newChunkHolder.externalOwner = server;
+                        SendTickListPacket.recoverChunk(message.world, message.cx, message.cz, newChunkHolder);
+                    }
+                });
             } else if (server != null) {
                 newChunkHolder.externalOwner = server;
                 // Keep local scheduled ticks until the receiver acknowledges their
