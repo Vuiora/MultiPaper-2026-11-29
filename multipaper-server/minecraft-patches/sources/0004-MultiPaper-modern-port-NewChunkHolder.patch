@@ -1,10 +1,11 @@
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
-@@ -68,6 +68,21 @@ public final class NewChunkHolder {
+@@ -68,6 +68,22 @@ public final class NewChunkHolder {
  
      public final ChunkTaskScheduler scheduler;
  
-+    public puregero.multipaper.ExternalServer externalOwner; // MultiPaper - Chunk owner
++    public volatile boolean multiPaperOwnerKnown; // MultiPaper 2026-12-14 - only unclaimed generation may bootstrap
++    public volatile puregero.multipaper.ExternalServer externalOwner; // MultiPaper - Chunk owner
 +    public java.util.Set<puregero.multipaper.ExternalServer> externalSubscribers = java.util.concurrent.ConcurrentHashMap.newKeySet(); // MultiPaper - Chunk subscribers
 +    public java.util.Set<puregero.multipaper.ExternalServer> externalEntitiesSubscribers = java.util.concurrent.ConcurrentHashMap.newKeySet(); // MultiPaper - entity subscribers
 +    public volatile boolean multiPaperEntitiesReady = false; // MultiPaper - entity data installed and safe to serve to peers
@@ -22,7 +23,7 @@
      // load/unload state
  
      // chunk data state
-@@ -451,6 +466,24 @@ public final class NewChunkHolder {
+@@ -451,6 +467,24 @@ public final class NewChunkHolder {
  
      private ChunkAccess currentChunk;
  
@@ -47,7 +48,7 @@
      // generation status state
  
      /**
-@@ -866,13 +899,14 @@ public final class NewChunkHolder {
+@@ -866,13 +900,14 @@ public final class NewChunkHolder {
          return this.unloadState = (chunk != null || entityChunk != null || poiChunk != null) ? new UnloadState(this, chunk, entityChunk, poiChunk) : null;
      }
  
@@ -64,7 +65,7 @@
  
          // unload chunk data
          if (chunk != null) {
-@@ -891,12 +925,17 @@ public final class NewChunkHolder {
+@@ -891,12 +926,17 @@ public final class NewChunkHolder {
              }
  
              this.asyncCompleteUnloadTask(MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, chunkWrite[0]);
@@ -83,7 +84,7 @@
  
              if (entityChunk.unload()) {
                  final ReentrantAreaLock.Node schedulingLock = this.scheduler.schedulingLockArea.lock(this.chunkX, this.chunkZ);
-@@ -1169,6 +1208,7 @@ public final class NewChunkHolder {
+@@ -1169,6 +1209,7 @@ public final class NewChunkHolder {
                  for (int dx = -NEIGHBOUR_RADIUS; dx <= NEIGHBOUR_RADIUS; ++dx) {
                      final NewChunkHolder holder = (dx | dz) == 0 ? this : this.scheduler.chunkHolderManager.getChunkHolder(dx + this.chunkX, dz + this.chunkZ);
                      if (loaded) {
@@ -91,7 +92,7 @@
                          if (holder.setNeighbourFullLoaded(-dx, -dz)) {
                              changedFullStatus.add(holder);
                          }
-@@ -1226,3 +1266,9 @@ public final class NewChunkHolder {
+@@ -1226,3 +1267,9 @@ public final class NewChunkHolder {
      private void changeEntityChunkStatus(final FullChunkStatus toStatus) {
 -        ((ChunkSystemServerLevel)this.world).moonrise$getEntityLookup().chunkStatusChange(this.chunkX, this.chunkZ, toStatus);
 +        final var entityLookup = ((ChunkSystemServerLevel)this.world).moonrise$getEntityLookup();
@@ -102,7 +103,7 @@
 +            entityChunk.updateStatus(toStatus, entityLookup);
 +        }
      }
-@@ -1465,6 +1511,8 @@ public final class NewChunkHolder {
+@@ -1465,6 +1512,8 @@ public final class NewChunkHolder {
          CHUNK_COMPLETION_ARRAY_HANDLE.setVolatile(this.chunkCompletions, newStatus.getIndex(), completion);
          this.lastChunkCompletion = completion;
  
@@ -111,7 +112,7 @@
          final ChunkStatus requestedGenStatus = this.requestedGenStatus;
  
          List<NewChunkHolder> needsScheduling = null;
-@@ -1542,6 +1590,8 @@ public final class NewChunkHolder {
+@@ -1542,6 +1591,8 @@ public final class NewChunkHolder {
  
              this.scheduleNeighbours(needsScheduling, scheduleList);
          }
@@ -120,10 +121,32 @@
      }
  
      private void scheduleNeighbours(final List<NewChunkHolder> needsScheduling, final List<ChunkProgressionTask> scheduleList) {
-@@ -1789,1 +1839,2 @@ private boolean saveEntities(final ChunkEntitySlices entities, final boolean unloading, final Completable<CompoundTag>[] entitySave) {
+@@ -1710,6 +1761,10 @@
+     private boolean saveChunk(final ChunkAccess chunk, final boolean unloading, final Completable<CompoundTag>[] chunkSave) {
++        // MultiPaper 2026-12-14 - a replica or former owner must not enqueue a second unload snapshot.
++        if (this.multiPaperOwnerKnown && !puregero.multipaper.MultiPaper.isChunkLocal(this)) {
++            return false;
++        }
+         if (!chunk.isUnsaved()) {
+             return false;
+         }
+         try {
+             final SerializableChunkData chunkData;
+@@ -1756,6 +1811,10 @@
+             if (chunkSave != null) {
+                 chunkSave[0] = completable;
+             }
+         } catch (final Throwable thr) {
++            if (chunkSave != null) {
++                chunkSave[0] = new Completable<>();
++                chunkSave[0].completeExceptionally(thr);
++            }
+             LOGGER.error("Failed to save chunk data (" + this.chunkX + "," + this.chunkZ + ") in world '" + WorldUtil.getWorldName(this.world) + "'", thr);
+         }
+@@ -1789,1 +1848,2 @@ private boolean saveEntities(final ChunkEntitySlices entities, final boolean unloading, final Completable<CompoundTag>[] entitySave) {
 +                puregero.multipaper.MultiPaperEntitiesHandler.willWriteEntities(this); // MultiPaper
                  MoonriseRegionFileIO.scheduleSave(
-@@ -1850,5 +1901,6 @@ private boolean saveEntities(final ChunkEntitySlices entities, final boolean unloading, final Completable<CompoundTag>[] entitySave) {
+@@ -1850,5 +1910,6 @@ private boolean saveEntities(final ChunkEntitySlices entities, final boolean unloading, final Completable<CompoundTag>[] entitySave) {
              if (save == null && this.lastEntitySaveNull) {
                  return false;
              }

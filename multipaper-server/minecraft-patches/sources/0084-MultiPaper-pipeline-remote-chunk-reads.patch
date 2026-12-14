@@ -10,17 +10,35 @@
  import net.minecraft.server.level.ServerLevel;
  import net.minecraft.world.level.chunk.storage.RegionFile;
  import net.minecraft.world.level.chunk.storage.RegionFileStorage;
-@@ -962,9 +963,8 @@
+@@ -233,6 +234,15 @@
+         return task.getPriority();
+     }
+-
++
++    // MultiPaper 2026-12-14: all coalesced saves share the final Master acknowledgement.
++    public static CompletableFuture<Void> chunkPersistence(ServerLevel world, int x, int z) {
++        final RegionDataController controller = getControllerFor(world, RegionFileType.CHUNK_DATA);
++        final ChunkIOTask task = controller.chunkTasks.get(CoordinateUtils.getChunkKey(x, z));
++        return task == null || task.inProgressWrite == null
++            ? CompletableFuture.completedFuture(null)
++            : task.persistence;
++    }
++
+     /**
+      * Sets the priority for all RegionFile types for the specified chunk. Note that great care should
+      * be taken using this method, as there can be multiple tasks tied to the same chunk that want different
+@@ -962,9 +972,9 @@
          private final InProgressRead inProgressRead;
          private volatile InProgressWrite inProgressWrite;
          private final ReferenceOpenHashSet<InProgressWrite> allPendingWrites = new ReferenceOpenHashSet<>();
  
 -        private RegionDataController.ReadData readData;
++        private final CompletableFuture<Void> persistence = new CompletableFuture<>();
          private RegionDataController.WriteData writeData;
          private boolean failedWrite;
  
          public ChunkIOTask(final ServerLevel world, final RegionDataController regionDataController,
-@@ -1095,80 +1095,52 @@
+@@ -1095,80 +1105,52 @@
                  // the readers will just use the in progress write, so the value in canRead is good to use without
                  // further synchronisation.
              }
@@ -137,7 +155,16 @@
              }
          }
  
-@@ -1268,8 +1240,23 @@
+@@ -1261,15 +1243,31 @@
+             if (inProgressWrite.throwable != null) {
++                failedWrite = true;
+                 LOGGER.error("Serialization task for chunk data failed: " + this.toString(), inProgressWrite.throwable);
+             } else {
+                 try {
+                     writeData = this.regionDataController.startWrite(this.chunkX, this.chunkZ, inProgressWrite.value);
+                 } catch (final Throwable thr) {
+-                    failedWrite = thr instanceof IOException;
++                    failedWrite = true;
                      LOGGER.error("Failed to write chunk data for task: " + this.toString(), thr);
                  }
              }
@@ -150,7 +177,7 @@
 +                    if (cause != null) {
 +                        LOGGER.error("Failed to write chunk data for task: " + this, cause);
 +                    }
-+                    if (!this.tryCompleteWrite(inProgressWrite, cause instanceof IOException)) {
++                    if (!this.tryCompleteWrite(inProgressWrite, cause != null)) {
 +                        this.scheduleWriteCompress();
 +                    }
 +                });
@@ -161,7 +188,19 @@
                  // null if a throwable was encountered
  
                  // we cannot continue to the I/O stage here, so try to complete
-@@ -1535,9 +1522,14 @@
+@@ -1354,6 +1352,11 @@
+             if (done[0]) {
+                 this.regionDataController.endTask(this);
++                if (failedWrite) {
++                    persistence.completeExceptionally(new IOException("Chunk persistence failed: " + this));
++                } else {
++                    persistence.complete(null);
++                }
+                 return true;
+             }
+             return false;
+         }
+@@ -1535,9 +1538,14 @@
          }
  
          public abstract RegionFileStorage getCache();

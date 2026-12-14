@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeAll;
 
 import java.io.IOException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -63,14 +64,30 @@ class MultiPaperChunkHandlerTestSuite {
         AtomicBoolean ownershipReleased = new AtomicBoolean();
         AtomicReference<Throwable> failure = new AtomicReference<>();
 
-        MultiPaperChunkHandler.afterChunkWrite(write, queuedOnTickThread::set, () -> ownershipReleased.set(true), failure::set);
+        CompletableFuture<Void> durable = new CompletableFuture<>();
+        MultiPaperChunkHandler.afterChunkWrite(write, durable, queuedOnTickThread::set, () -> ownershipReleased.set(true), failure::set);
 
         assertNull(queuedOnTickThread.get(), "Ownership release must wait while the chunk write is pending");
         assertTrue(write.complete(new CompoundTag()));
+        assertNull(queuedOnTickThread.get(), "Serialization is not a Master acknowledgement");
+        durable.complete(null);
         assertNotNull(queuedOnTickThread.get(), "A successful durable write should schedule ownership release");
         queuedOnTickThread.get().run();
         assertTrue(ownershipReleased.get());
         assertNull(failure.get());
+    }
+
+    @Test
+    void failedPendingAutosaveKeepsOwnershipEvenWithoutNewUnloadData() {
+        CompletableFuture<Void> durable = new CompletableFuture<>();
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        AtomicBoolean released = new AtomicBoolean();
+        MultiPaperChunkHandler.afterChunkWrite(null, durable, Runnable::run, () -> released.set(true), error::set);
+        assertFalse(released.get());
+        IOException failure = new IOException("Master rejected autosave");
+        durable.completeExceptionally(failure);
+        assertSame(failure, error.get());
+        assertFalse(released.get());
     }
 
     @Test
@@ -81,7 +98,8 @@ class MultiPaperChunkHandlerTestSuite {
         AtomicReference<Throwable> failure = new AtomicReference<>();
         IOException writeFailure = new IOException("synthetic persistence failure");
 
-        MultiPaperChunkHandler.afterChunkWrite(write, queuedOnTickThread::set, () -> ownershipReleased.set(true), failure::set);
+        CompletableFuture<Void> durable = new CompletableFuture<>();
+        MultiPaperChunkHandler.afterChunkWrite(write, durable, queuedOnTickThread::set, () -> ownershipReleased.set(true), failure::set);
 
         assertTrue(write.completeExceptionally(writeFailure));
         assertNull(queuedOnTickThread.get(), "A failed chunk write must not release ownership");

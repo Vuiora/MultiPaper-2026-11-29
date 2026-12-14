@@ -68,6 +68,8 @@ public class MasterBoundProtocol extends Protocol<MasterBoundMessage> {
         addMessage(RegisterPlayerSessionMessage.class, RegisterPlayerSessionMessage::new);
         addMessage(PlayerChunkSampleMessage.class, PlayerChunkSampleMessage::new);
         addMessage(CompleteChunkMigrationMessage.class, CompleteChunkMigrationMessage::new);
+    // Added 2026-12-14 for console telemetry.
+        addMessage(ConsolePositionMessage.class, ConsolePositionMessage::new);
     }
 
 }

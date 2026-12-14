@@ -69,6 +69,8 @@ import java.util.zip.DeflaterOutputStream;
 import java.util.zip.InflaterInputStream;
 
 public class MultiPaper {
+    // Added 2026-12-14. Position reporting is separate from anonymous heat sampling.
+    private static final boolean REPORT_POSITIONS = Boolean.getBoolean("multipaper.consolePositions");
     private static final boolean SAMPLE_PLAYER_CHUNKS = Boolean.getBoolean("multipaper.samplePlayerChunks");
 
     private static MultiPaperConnection multiPaperConnection = null;
@@ -123,12 +125,19 @@ public class MultiPaper {
 
         if (hasBeen1Seconds) {
             last1Seconds = System.currentTimeMillis();
-            if (SAMPLE_PLAYER_CHUNKS) {
+            if (SAMPLE_PLAYER_CHUNKS || REPORT_POSITIONS) {
                 for (ServerPlayer player : MinecraftServer.getServer().getPlayerList().getPlayers()) {
                     if (isRealPlayer(player)) {
-                        ChunkPos pos = player.chunkPosition();
-                        getConnection().trySendIfActive(new PlayerChunkSampleMessage(
-                                player.level().getWorld().getName(), pos.x(), pos.z()));
+                        String world = player.level().getWorld().getName();
+                        if (SAMPLE_PLAYER_CHUNKS) {
+                            ChunkPos pos = player.chunkPosition();
+                            getConnection().trySendIfActive(new PlayerChunkSampleMessage(world, pos.x(), pos.z()));
+                        }
+                        if (REPORT_POSITIONS) {
+                            BlockPos pos = player.blockPosition();
+                            getConnection().trySendIfActive(new ConsolePositionMessage(player.getUUID(),
+                                    player.getScoreboardName(), world, pos.getX(), pos.getY(), pos.getZ()));
+                        }
                     }
                 }
             }
@@ -680,6 +689,7 @@ public class MultiPaper {
     private static boolean unlockChunk(NewChunkHolder newChunkHolder, ChunkAccess chunkAccess, ChunkEntitySlices chunkEntitySlices, boolean persistChunk) {
         if (!prepareHandoff(newChunkHolder, chunkAccess, chunkEntitySlices, persistChunk)) return false;
         getConnection().send(new UnlockChunkMessage(newChunkHolder.world.getWorld().getName(), newChunkHolder.chunkX, newChunkHolder.chunkZ));
+        newChunkHolder.multiPaperOwnerKnown = true;
         newChunkHolder.externalOwner = null;
         newChunkHolder.hasExternalLockRequest = false;
         return true;
@@ -688,6 +698,8 @@ public class MultiPaper {
     static boolean prepareHandoff(NewChunkHolder newChunkHolder, ChunkAccess chunkAccess,
                                   ChunkEntitySlices chunkEntitySlices, boolean persistChunk) {
         if (chunkAccess instanceof LevelChunk levelChunk && MultiPaper.isChunkLocal(newChunkHolder)) {
+            // Do not let an older asynchronous autosave land after the final ownership snapshot.
+            if (persistChunk && !MultiPaperChunkHandler.persistence(newChunkHolder).isDone()) return false;
             if (!MultiPaperExternalBlocksHandler.persistTicksBeforeUnlock(levelChunk)) {
                 // Keep the Master lock until a durable sender recovery copy exists.
                 return false;

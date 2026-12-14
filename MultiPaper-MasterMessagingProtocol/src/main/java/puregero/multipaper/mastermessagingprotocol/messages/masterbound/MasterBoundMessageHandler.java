@@ -104,4 +104,6 @@ public abstract class MasterBoundMessageHandler extends MessageHandler<MasterBou
 
     public void handle(PlayerChunkSampleMessage message) { }
     public void handle(CompleteChunkMigrationMessage message) { }
+    // Added 2026-12-14 for console telemetry.
+    public void handle(ConsolePositionMessage message) { }
 }

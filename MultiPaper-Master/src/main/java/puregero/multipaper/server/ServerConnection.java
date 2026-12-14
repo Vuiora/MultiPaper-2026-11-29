@@ -47,6 +47,16 @@ public class ServerConnection extends MasterBoundMessageHandler {
 
     private volatile double tps;
     private volatile double tickMillis;
+
+    double tickMillis() {
+        return tickMillis;
+    }
+
+    @Override
+    public void handle(ConsolePositionMessage message) {
+        if (hasPlayer(message.id)) ChunkConsole.position(this, message);
+    }
+
     private volatile long lastTickSample;
 
     int loadPenalty() {

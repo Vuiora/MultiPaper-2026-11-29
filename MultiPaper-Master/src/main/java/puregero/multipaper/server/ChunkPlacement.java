@@ -56,12 +56,16 @@ final class ChunkPlacement {
     }
 
     synchronized int activityTier(ChunkKey key) {
-        Heat heat = samples.get(key);
-        if (heat == null) return 1;
-        long now = clock.getAsLong();
-        double score = Math.max(heat.at(now), heat.history(now) / 60);
+        double score = score(key);
         if (score >= 30) return 3;
         return score >= 5 ? 2 : 1;
+    }
+
+    synchronized double score(ChunkKey key) {
+        Heat heat = samples.get(key);
+        if (heat == null) return 0;
+        long now = clock.getAsLong();
+        return Math.max(heat.at(now), heat.history(now) / 60);
     }
 
     void startPersistence(Path file) throws IOException {

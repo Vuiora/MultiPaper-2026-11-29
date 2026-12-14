@@ -502,6 +502,7 @@ public class MultiPaperConnection extends ServerBoundMessageHandler {
 
         NewChunkHolder newChunkHolder = MultiPaper.getChunkHolder(message.world, message.cx, message.cz);
         if (newChunkHolder != null) {
+            newChunkHolder.multiPaperOwnerKnown = true;
             if (newChunkHolder.externalOwner != null && newChunkHolder.externalOwner.isMe() && server != null && !server.isMe()) {
                 if (newChunkHolder.getCurrentChunk() instanceof LevelChunk levelChunk) {
                     server.getConnection().send(new SendEntitiesPacket(levelChunk));
@@ -573,6 +574,7 @@ public class MultiPaperConnection extends ServerBoundMessageHandler {
         MultiPaper.runSync(() -> {
             NewChunkHolder newChunkHolder = MultiPaper.getChunkHolder(message.world, message.cx, message.cz);
             if (newChunkHolder != null) {
+                if (ownerServer != null) newChunkHolder.multiPaperOwnerKnown = true;
                 newChunkHolder.externalOwner = ownerServer;
                 newChunkHolder.externalSubscribers.clear();
                 newChunkHolder.externalSubscribers.addAll(servers);

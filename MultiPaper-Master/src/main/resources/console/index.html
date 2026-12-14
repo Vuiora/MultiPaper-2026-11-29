@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MultiPaper · 区块调度</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><i></i>MultiPaper</div><span class="divider"></span>区块调度
+  <div class="spacer"></div><span id="status" role="status">连接中</span><time id="clock"></time>
+  <button id="pause">暂停刷新</button>
+</div></header>
+<main class="wrap">
+  <div class="metrics">
+    <div>在线节点<strong id="online">—</strong></div>
+    <div>已上报玩家<strong id="count">—</strong></div>
+    <div>已分配区块<strong id="total">—</strong></div>
+    <div>视区热点<strong id="hot">—</strong></div>
+    <div>迁移中<strong id="moving">—</strong></div>
+  </div>
+  <div class="layout">
+    <section class="map">
+      <div class="bar heading"><h2>区块地图</h2><select id="world" aria-label="世界"></select>
+        <div class="spacer"></div><div class="switch"><button id="heat" class="selected">热度</button><button id="owners">归属</button></div>
+      </div>
+      <div class="surface">
+        <canvas id="grid" aria-label="区块地图，拖动平移，滚轮缩放，点击查看区块"></canvas>
+        <div class="controls"><button id="plus" aria-label="放大">+</button><button id="minus" aria-label="缩小">−</button><button id="home" title="回到玩家或已加载区域" aria-label="重新定位">◎</button></div>
+        <div id="hint"></div>
+      </div>
+      <div class="bar legend"><div id="scale"></div><span id="coords"></span></div>
+      <div id="detail">点击区块查看归属和热度</div>
+    </section>
+    <aside>
+      <section>
+        <div class="bar heading"><h2>节点负载</h2><div class="spacer"></div><div class="switch"><button class="selected" id="mspt">MSPT</button><button id="tps">TPS</button></div></div>
+        <canvas id="chart" aria-label="各节点最近 60 秒的性能曲线"></canvas>
+        <div id="nodes"></div>
+      </section>
+      <section><div class="bar heading"><h2>玩家位置</h2><div class="spacer"></div><span>X / Y / Z</span></div><div id="people"></div></section>
+    </aside>
+  </div>
+  <section class="log"><div class="bar heading"><h2>区块迁移</h2><div class="spacer"></div><span>最近 100 条 · 点击定位</span></div><div id="events"></div></section>
+</main>
+</body></html>

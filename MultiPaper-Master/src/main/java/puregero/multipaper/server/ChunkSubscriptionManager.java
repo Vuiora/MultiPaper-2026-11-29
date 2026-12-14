@@ -38,6 +38,7 @@ public class ChunkSubscriptionManager {
                     || ChunkLockManager.hasFailedWrite(key)) return;
             long ticket = tickets.incrementAndGet();
             migrations.put(key, new Migration(ticket, now, target, false));
+            ChunkConsole.migration(key, owner, target, ticket, false);
             owner.send(new PrepareChunkMigrationMessage(key.world, key.x, key.z, ticket));
         }
     }
@@ -72,6 +73,7 @@ public class ChunkSubscriptionManager {
             previousOwners.put(key, pending.target);
             migrations.put(key, new Migration(ticket, System.nanoTime(), null, false));
             updateOwner(pending.target, subscribers, key.world, key.x, key.z);
+            ChunkConsole.migration(key, owner, pending.target, ticket, true);
             System.out.println("Migrated " + key + " from " + owner.getBungeeCordName()
                     + " to " + pending.target.getBungeeCordName());
         }
@@ -99,6 +101,10 @@ public class ChunkSubscriptionManager {
     // ownership and subscription bookkeeping must support concurrent per-connection updates.
     private static final Map<ServerConnection, Set<ChunkKey>> lockedChunks = new ConcurrentHashMap<>();
     private static final Map<ServerConnection, Set<ChunkKey>> subscribedChunks = new ConcurrentHashMap<>();
+
+    static Set<ChunkKey> ownedKeys() {
+        return Collections.unmodifiableSet(chunkLocks.keySet());
+    }
 
     public static ServerConnection getOwner(String world, int cx, int cz) {
         ChunkKey key = new ChunkKey(world, cx, cz);

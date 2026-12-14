@@ -1,4 +1,7 @@
+// Modified 2026-12-14: hold ownership through the final region write acknowledgement.
 package puregero.multipaper;
+
+import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
 
 import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
 import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder;
@@ -54,6 +57,9 @@ public class MultiPaperChunkHandler {
 
     public static void onChunkUnload(NewChunkHolder newChunkHolder, @Nullable ChunkAccess chunk, @Nullable ChunkEntitySlices chunkEntitySlices, @Nullable Completable<CompoundTag> chunkWrite) {
         Runnable finishUnload = () -> {
+            // A reload may have reacquired the same backend lock while the write was in flight.
+            NewChunkHolder current = MultiPaper.getChunkHolder(newChunkHolder.world, newChunkHolder.chunkX, newChunkHolder.chunkZ);
+            if (current != null && current.getCurrentChunk() != null && current.hasExternalLockRequest) return;
             boolean unsubscribed = releaseOwnershipThenUnsubscribe(newChunkHolder.hasExternalLockRequest,
                     () -> MultiPaper.unlockChunkAfterPersistedUnload(newChunkHolder, chunk, chunkEntitySlices),
                     () -> MultiPaper.getConnection().sendAndAwaitReply(new UnsubscribeChunkMessage(newChunkHolder.world.getWorld().getName(), newChunkHolder.chunkX, newChunkHolder.chunkZ), BooleanMessageReply.class).thenRun(() ->
@@ -64,13 +70,18 @@ public class MultiPaperChunkHandler {
             }
         };
 
-        if (chunkWrite == null) {
+        CompletableFuture<Void> durable = persistence(newChunkHolder);
+        if (chunkWrite == null && durable.isDone() && !durable.isCompletedExceptionally()) {
             finishUnload.run();
-        } else {
-            afterChunkWrite(chunkWrite, MultiPaper::runSync, finishUnload, failure ->
-                LOGGER.error("Could not confirm chunk {} save before releasing its Master ownership", newChunkHolder.chunkX + "," + newChunkHolder.chunkZ, failure)
-            );
+            return;
         }
+        afterChunkWrite(chunkWrite, durable, MultiPaper::runSync, finishUnload, failure ->
+            LOGGER.error("Could not confirm chunk {} save before releasing its Master ownership", newChunkHolder.chunkX + "," + newChunkHolder.chunkZ, failure)
+        );
+    }
+
+    static CompletableFuture<Void> persistence(NewChunkHolder holder) {
+        return MoonriseRegionFileIO.chunkPersistence(holder.world, holder.chunkX, holder.chunkZ);
     }
 
     static boolean releaseOwnershipThenUnsubscribe(boolean ownershipReleaseRequired, BooleanSupplier releaseOwnership, Runnable unsubscribe) {
@@ -79,15 +90,20 @@ public class MultiPaperChunkHandler {
         return true;
     }
 
-    static void afterChunkWrite(Completable<CompoundTag> chunkWrite, Consumer<Runnable> runOnTickThread,
-                                Runnable afterSave, Consumer<Throwable> onFailure) {
-        chunkWrite.whenComplete((ignored, failure) -> {
-            if (failure != null) {
-                onFailure.accept(failure);
-            } else {
-                runOnTickThread.accept(afterSave);
-            }
+    static void afterChunkWrite(@Nullable Completable<CompoundTag> chunkWrite, CompletableFuture<Void> durable,
+                                Consumer<Runnable> runOnTickThread, Runnable afterSave, Consumer<Throwable> onFailure) {
+        Runnable waitForMaster = () -> durable.whenComplete((ignored, failure) -> {
+            if (failure != null) onFailure.accept(failure);
+            else runOnTickThread.accept(afterSave);
         });
+        if (chunkWrite == null) {
+            waitForMaster.run();
+        } else {
+            chunkWrite.whenComplete((ignored, failure) -> {
+                if (failure != null) onFailure.accept(failure);
+                else waitForMaster.run();
+            });
+        }
     }
 
     public static void onChunkUnsubscribed(String world, int cx, int cz) {
