@@ -1,3 +1,5 @@
+// Modified 2026-12-13 for cooperative chunk migration.
+// Modified 2026-12-13 for MultiPaper player chunk activity sampling.
 package puregero.multipaper.mastermessagingprotocol.messages.masterbound;
 
 import puregero.multipaper.mastermessagingprotocol.messages.MessageHandler;
@@ -99,4 +101,7 @@ public abstract class MasterBoundMessageHandler extends MessageHandler<MasterBou
     public abstract void handle(PersistContainerTransactionMessage message);
 
     public abstract void handle(RequestEntityIdBlock message);
+
+    public void handle(PlayerChunkSampleMessage message) { }
+    public void handle(CompleteChunkMigrationMessage message) { }
 }

@@ -74,6 +74,7 @@ public class ChunkLockManager {
             }
             locks.writeCompleted(connection, world, cx, cz);
             if (successful) {
+                ChunkSubscriptionManager.recordMigrationSave(key, connection);
                 Set<ServerConnection> deferred = deferredUnlocks.remove(key);
                 if (deferred != null && !deferred.isEmpty()) {
                     retryingOwners = new ArrayList<>(deferred);

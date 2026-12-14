@@ -1,3 +1,4 @@
+// Modified 2026-12-13 for MultiPaper player chunk activity sampling.
 package puregero.multipaper;
 
 import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder;
@@ -68,6 +69,7 @@ import java.util.zip.DeflaterOutputStream;
 import java.util.zip.InflaterInputStream;
 
 public class MultiPaper {
+    private static final boolean SAMPLE_PLAYER_CHUNKS = Boolean.getBoolean("multipaper.samplePlayerChunks");
 
     private static MultiPaperConnection multiPaperConnection = null;
     private static final Logger LOGGER = LogManager.getLogger(MultiPaper.class.getSimpleName());
@@ -119,7 +121,18 @@ public class MultiPaper {
         
         boolean hasBeen1Seconds = last1Seconds < System.currentTimeMillis() - 1000;
 
-        if (hasBeen1Seconds) last1Seconds = System.currentTimeMillis();
+        if (hasBeen1Seconds) {
+            last1Seconds = System.currentTimeMillis();
+            if (SAMPLE_PLAYER_CHUNKS) {
+                for (ServerPlayer player : MinecraftServer.getServer().getPlayerList().getPlayers()) {
+                    if (isRealPlayer(player)) {
+                        ChunkPos pos = player.chunkPosition();
+                        getConnection().trySendIfActive(new PlayerChunkSampleMessage(
+                                player.level().getWorld().getName(), pos.x(), pos.z()));
+                    }
+                }
+            }
+        }
 
         Bukkit.getWorlds().forEach(world -> {
             net.minecraft.world.level.storage.SavedDataStorage persistentData = ((CraftWorld) world).getHandle().getDataStorage();
@@ -665,6 +678,15 @@ public class MultiPaper {
     }
 
     private static boolean unlockChunk(NewChunkHolder newChunkHolder, ChunkAccess chunkAccess, ChunkEntitySlices chunkEntitySlices, boolean persistChunk) {
+        if (!prepareHandoff(newChunkHolder, chunkAccess, chunkEntitySlices, persistChunk)) return false;
+        getConnection().send(new UnlockChunkMessage(newChunkHolder.world.getWorld().getName(), newChunkHolder.chunkX, newChunkHolder.chunkZ));
+        newChunkHolder.externalOwner = null;
+        newChunkHolder.hasExternalLockRequest = false;
+        return true;
+    }
+
+    static boolean prepareHandoff(NewChunkHolder newChunkHolder, ChunkAccess chunkAccess,
+                                  ChunkEntitySlices chunkEntitySlices, boolean persistChunk) {
         if (chunkAccess instanceof LevelChunk levelChunk && MultiPaper.isChunkLocal(newChunkHolder)) {
             if (!MultiPaperExternalBlocksHandler.persistTicksBeforeUnlock(levelChunk)) {
                 // Keep the Master lock until a durable sender recovery copy exists.
@@ -697,9 +719,6 @@ public class MultiPaper {
                 }
             }
         }
-        getConnection().send(new UnlockChunkMessage(newChunkHolder.world.getWorld().getName(), newChunkHolder.chunkX, newChunkHolder.chunkZ));
-        newChunkHolder.externalOwner = null;
-        newChunkHolder.hasExternalLockRequest = false;
         return true;
     }
 

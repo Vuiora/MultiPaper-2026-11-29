@@ -5,12 +5,77 @@ import puregero.multipaper.mastermessagingprotocol.messages.serverbound.AddChunk
 import puregero.multipaper.mastermessagingprotocol.messages.serverbound.ChunkSubscribersSyncMessage;
 import puregero.multipaper.mastermessagingprotocol.messages.serverbound.RemoveChunkSubscriberMessage;
 import puregero.multipaper.mastermessagingprotocol.messages.serverbound.SetChunkOwnerMessage;
+import puregero.multipaper.mastermessagingprotocol.messages.serverbound.PrepareChunkMigrationMessage;
 import puregero.multipaper.server.util.ChunkLock;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class ChunkSubscriptionManager {
+
+    static final ChunkPlacement placement = new ChunkPlacement(System.getProperty("multipaper.chunkTiers", ""), System::nanoTime);
+
+    private static final boolean liveMigration = Boolean.getBoolean("multipaper.liveMigration");
+    private static final AtomicLong tickets = new AtomicLong();
+    private record Migration(long ticket, long started, ServerConnection target, boolean saved) { }
+    private static final Map<ChunkKey, Migration> migrations = new ConcurrentHashMap<>();
+
+    static void considerMigration(ChunkKey key) {
+        if (!liveMigration || !placement.enabled()) return;
+        synchronized (ChunkLock.getChunkLock(key)) {
+            List<ServerConnection> queue = chunkLocks.get(key);
+            if (queue == null || queue.size() < 2) return;
+            long now = System.nanoTime();
+            Migration last = migrations.get(key);
+            if (last != null && now - last.started < TimeUnit.SECONDS.toNanos(30)) return;
+            ServerConnection owner = queue.getFirst();
+            List<ServerConnection> subscribers = chunkSubscribers.get(key);
+            if (!owner.canMigrate() || subscribers == null || !subscribers.contains(owner)) return;
+            ServerConnection target = placement.preferredPeer(key, queue, subscribers);
+            if (target == null || ChunkLockManager.hasPendingWrites(key.world, key.x, key.z)
+                    || ChunkLockManager.hasFailedWrite(key)) return;
+            long ticket = tickets.incrementAndGet();
+            migrations.put(key, new Migration(ticket, now, target, false));
+            owner.send(new PrepareChunkMigrationMessage(key.world, key.x, key.z, ticket));
+        }
+    }
+
+    // Called inside the same chunk lock as write completion, before acknowledging the save.
+    static void recordMigrationSave(ChunkKey key, ServerConnection writer) {
+        if (!liveMigration) return;
+        Migration request = migrations.get(key);
+        if (request != null && request.target != null && getOwner(key.world, key.x, key.z) == writer) {
+            migrations.put(key, new Migration(request.ticket, request.started, request.target, true));
+        }
+    }
+
+    static void completeMigration(ServerConnection owner, ChunkKey key, long ticket) {
+        synchronized (ChunkLock.getChunkLock(key)) {
+            Migration pending = migrations.get(key);
+            List<ServerConnection> queue = chunkLocks.get(key);
+            List<ServerConnection> subscribers = chunkSubscribers.get(key);
+            if (queue == null || queue.getFirst() != owner) return;
+            if (pending == null || pending.ticket != ticket || !pending.saved || pending.target == null
+                    || System.nanoTime() - pending.started > TimeUnit.SECONDS.toNanos(10)
+                    || subscribers == null || !subscribers.contains(owner)
+                    || placement.preferredPeer(key, queue, subscribers) != pending.target
+                    || ChunkLockManager.hasPendingWrites(key.world, key.x, key.z)
+                    || ChunkLockManager.hasFailedWrite(key)) {
+                updateOwner(owner, List.of(owner), key.world, key.x, key.z);
+                return;
+            }
+            // Keep both lock requests registered. Only the first entry may write.
+            queue.remove(pending.target);
+            queue.addFirst(pending.target);
+            previousOwners.put(key, pending.target);
+            migrations.put(key, new Migration(ticket, System.nanoTime(), null, false));
+            updateOwner(pending.target, subscribers, key.world, key.x, key.z);
+            System.out.println("Migrated " + key + " from " + owner.getBungeeCordName()
+                    + " to " + pending.target.getBungeeCordName());
+        }
+    }
 
     public enum ChunkWriteRejection {
         NONE,
@@ -195,19 +260,16 @@ public class ChunkSubscriptionManager {
         synchronized (ChunkLock.getChunkLock(key)) {
             List<ServerConnection> serverConnections = chunkLocks.get(key);
             if (serverConnections != null) {
-                for (int i = 0; i < serverConnections.size(); i++) {
-                    if (serverConnections.get(i) == serverConnection) {
-                        serverConnections.remove(i--);
-
-                        if (i == -1) {
-                            if (chunkSubscribers.get(key) != null) {
-                                if (serverConnections.isEmpty()) {
-                                    updateOwner(null, chunkSubscribers.get(key), key.world, key.x, key.z);
-                                } else {
-                                    updateOwner(serverConnections.get(0), chunkSubscribers.get(key), key.world, key.x, key.z);
-                                }
-                            }
-                        }
+                boolean ownerLeaving = serverConnections.get(0) == serverConnection;
+                serverConnections.remove(serverConnection);
+                Migration migration = migrations.get(key);
+                if (ownerLeaving || (migration != null && migration.target == serverConnection)) migrations.remove(key);
+                if (ownerLeaving) {
+                    placement.promote(key, serverConnections);
+                    List<ServerConnection> subscribers = chunkSubscribers.get(key);
+                    if (subscribers != null) {
+                        updateOwner(serverConnections.isEmpty() ? null : serverConnections.get(0),
+                                subscribers, key.world, key.x, key.z);
                     }
                 }
                 if (serverConnections.isEmpty()) {

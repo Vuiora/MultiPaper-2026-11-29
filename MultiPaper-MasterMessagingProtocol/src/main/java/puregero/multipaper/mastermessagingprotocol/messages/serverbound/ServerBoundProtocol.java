@@ -1,3 +1,4 @@
+// Modified 2026-12-13 for cooperative chunk migration.
 package puregero.multipaper.mastermessagingprotocol.messages.serverbound;
 
 import puregero.multipaper.mastermessagingprotocol.messages.Protocol;
@@ -28,6 +29,7 @@ public class ServerBoundProtocol extends Protocol<ServerBoundMessage> {
         addMessage(NullableStringMessageReply.class, NullableStringMessageReply::new);
         addMessage(KeyValueStringMapMessageReply.class, KeyValueStringMapMessageReply::new);
         addMessage(IntegerPairMessageReply.class, IntegerPairMessageReply::new);
+        addMessage(PrepareChunkMigrationMessage.class, PrepareChunkMigrationMessage::new);
     }
 
 }

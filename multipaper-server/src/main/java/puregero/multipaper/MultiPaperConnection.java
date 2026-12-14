@@ -1,3 +1,4 @@
+// Modified 2026-12-13 for cooperative chunk migration.
 package puregero.multipaper;
 
 import com.google.common.collect.Maps;
@@ -123,6 +124,10 @@ public class MultiPaperConnection extends ServerBoundMessageHandler {
         supportsPlayerInventoryOwnerTransactionProtocol = false;
         LOGGER.info("Connected to " + channel.remoteAddress());
         channel.write(new HelloMessage(myName, thisServersUuid));
+        if (Boolean.getBoolean("multipaper.liveMigration")) {
+            // The empty world is reserved for capability registration on this connection.
+            channel.write(new CompleteChunkMigrationMessage("", 0, 0, 0));
+        }
 
         if (port >= 0) {
             channel.write(new SetPortMessage(port));
@@ -465,6 +470,28 @@ public class MultiPaperConnection extends ServerBoundMessageHandler {
             } else if (future.cause() != null) {
                 future.cause().printStackTrace();
             }
+        });
+    }
+
+    @Override
+    public void handle(PrepareChunkMigrationMessage message) {
+        SocketChannel source = channel;
+        NewChunkHolder holder = MultiPaper.getChunkHolder(message.world, message.cx, message.cz);
+        if (holder == null || !Boolean.getBoolean("multipaper.liveMigration")) return;
+        MultiPaper.runSync(() -> {
+            if (source != channel || !source.isActive() || !holder.hasExternalLockRequest
+                    || MultiPaper.getChunkHolder(message.world, message.cx, message.cz) != holder
+                    || !MultiPaper.isChunkLocal(holder) || !(holder.getCurrentChunk() instanceof LevelChunk chunk)
+                    || holder.getEntityChunk() == null) return;
+            for (var block : chunk.getBlockEntities().values()) {
+                if (block instanceof net.minecraft.world.Container container && !container.getViewers().isEmpty()) return;
+            }
+            if (!MultiPaper.prepareHandoff(holder, chunk, holder.getEntityChunk(), true)) return;
+            if (source != channel || !source.isActive() || !MultiPaper.isChunkLocal(holder)) return;
+            // Pause local simulation until Master confirms the new owner or restores this one.
+            holder.externalOwner = null;
+            source.writeAndFlush(new CompleteChunkMigrationMessage(message.world, message.cx, message.cz, message.ticket))
+                    .addListener(io.netty.channel.ChannelFutureListener.CLOSE_ON_FAILURE);
         });
     }
 

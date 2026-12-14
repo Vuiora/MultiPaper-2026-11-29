@@ -1,3 +1,5 @@
+// Modified 2026-12-13 for cooperative chunk migration.
+// Modified 2026-12-13 for MultiPaper player chunk activity sampling.
 package puregero.multipaper.mastermessagingprotocol.messages.masterbound;
 
 import puregero.multipaper.mastermessagingprotocol.messages.Protocol;
@@ -64,6 +66,8 @@ public class MasterBoundProtocol extends Protocol<MasterBoundMessage> {
         // New message types must be appended, never inserted into the list.
         addMessage(CommitPlayerDataTransactionMessage.class, CommitPlayerDataTransactionMessage::new);
         addMessage(RegisterPlayerSessionMessage.class, RegisterPlayerSessionMessage::new);
+        addMessage(PlayerChunkSampleMessage.class, PlayerChunkSampleMessage::new);
+        addMessage(CompleteChunkMigrationMessage.class, CompleteChunkMigrationMessage::new);
     }
 
 }

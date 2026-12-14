@@ -27,6 +27,13 @@ dependencies {
     annotationProcessor("com.velocitypowered:velocity-api:4.2.0")
 }
 
+tasks.processResources {
+    from("LICENSE.txt") {
+        into("META-INF")
+        rename { "MultiPaper-Master-MIT.txt" }
+    }
+}
+
 tasks.jar {
     manifest {
         attributes(

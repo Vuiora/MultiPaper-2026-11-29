@@ -55,6 +55,11 @@ public class MultiPaperServer extends MessageBootstrap<MasterBoundMessage, Serve
             }
         }
 
+        try {
+            ChunkSubscriptionManager.placement.startPersistence(java.nio.file.Path.of("chunk-heat.bin"));
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException("Cannot load chunk-heat.bin", failure);
+        }
         new MultiPaperServer(address, port);
 
         if (new CommandLineInput().run()) {

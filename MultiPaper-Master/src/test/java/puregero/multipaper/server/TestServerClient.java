@@ -8,6 +8,7 @@ import puregero.multipaper.mastermessagingprotocol.messages.Message;
 import puregero.multipaper.mastermessagingprotocol.messages.masterbound.MasterBoundMessage;
 import puregero.multipaper.mastermessagingprotocol.messages.masterbound.MasterBoundProtocol;
 import puregero.multipaper.mastermessagingprotocol.messages.serverbound.AddChunkSubscriberMessage;
+import puregero.multipaper.mastermessagingprotocol.messages.serverbound.PrepareChunkMigrationMessage;
 import puregero.multipaper.mastermessagingprotocol.messages.serverbound.AddEntitySubscriberMessage;
 import puregero.multipaper.mastermessagingprotocol.messages.serverbound.ChunkSubscribersSyncMessage;
 import puregero.multipaper.mastermessagingprotocol.messages.serverbound.DataUpdateMessage;
@@ -53,6 +54,13 @@ public class TestServerClient extends ServerBoundMessageHandler {
     private final CompletableFuture<Boolean> capabilityFuture = new CompletableFuture<>();
     private final CompletableFuture<Boolean> sessionCapabilityFuture = new CompletableFuture<>();
     private final CompletableFuture<Boolean> ownerInventoryCapabilityFuture = new CompletableFuture<>();
+    final BlockingQueue<PrepareChunkMigrationMessage> migrations = new LinkedBlockingQueue<>();
+
+    @Override
+    public void handle(PrepareChunkMigrationMessage message) {
+        migrations.add(message);
+    }
+
     public final BlockingQueue<SetChunkOwnerMessage> chunkOwnerUpdates = new LinkedBlockingQueue<>();
     public final BlockingQueue<ServerStartedMessage> serverStartedMessages = new LinkedBlockingQueue<>();
     public final BlockingQueue<AddChunkSubscriberMessage> chunkSubscriberAdds = new LinkedBlockingQueue<>();

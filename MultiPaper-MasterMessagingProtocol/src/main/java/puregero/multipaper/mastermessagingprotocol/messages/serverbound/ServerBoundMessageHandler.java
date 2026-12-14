@@ -1,3 +1,4 @@
+// Modified 2026-12-13 for cooperative chunk migration.
 package puregero.multipaper.mastermessagingprotocol.messages.serverbound;
 
 import puregero.multipaper.mastermessagingprotocol.messages.MessageHandler;
@@ -38,4 +39,5 @@ public abstract class ServerBoundMessageHandler extends MessageHandler<ServerBou
     public abstract void handle(ChunkSubscribersSyncMessage message);
 
     public abstract void handle(EntitySubscribersSyncMessage message);
+    public void handle(PrepareChunkMigrationMessage message) { }
 }

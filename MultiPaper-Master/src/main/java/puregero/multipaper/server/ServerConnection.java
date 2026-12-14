@@ -2,6 +2,7 @@ package puregero.multipaper.server;
 
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.socket.SocketChannel;
+import puregero.multipaper.mastermessagingprotocol.ChunkKey;
 import puregero.multipaper.mastermessagingprotocol.messages.masterbound.*;
 import puregero.multipaper.mastermessagingprotocol.messages.serverbound.ServerBoundMessage;
 import puregero.multipaper.mastermessagingprotocol.messages.serverbound.SetSecretMessage;
@@ -21,13 +22,38 @@ import java.util.function.Consumer;
 public class ServerConnection extends MasterBoundMessageHandler {
     private final SocketChannel channel;
 
+    // Accessed only on this channel's event loop. Identity distinguishes a re-lock after cancellation.
+    private final Map<ChunkKey, LockChunkMessage> pendingClaims = new HashMap<>();
     private String name;
-    private long lastPing = System.currentTimeMillis();
+    private volatile long lastPing = System.currentTimeMillis();
     private final CircularTimer timer = new CircularTimer();
     public final HashSet<UUID> playerUUIDs = new HashSet<>();
     private final Set<UUID> disconnectingPlayers = ConcurrentHashMap.newKeySet();
     private final List<Player> players = new ArrayList<>();
-    private double tps;
+    private volatile boolean migrationReady;
+
+    boolean canMigrate() {
+        return migrationReady && isOnline() && channel.isActive();
+    }
+
+    @Override
+    public void handle(CompleteChunkMigrationMessage message) {
+        if (message.ticket == 0 && message.world.isEmpty()) {
+            migrationReady = true;
+            return;
+        }
+        ChunkSubscriptionManager.completeMigration(this, new ChunkKey(message.world, message.cx, message.cz), message.ticket);
+    }
+
+    private volatile double tps;
+    private volatile double tickMillis;
+    private volatile long lastTickSample;
+
+    int loadPenalty() {
+        if (lastTickSample == 0) return 0;
+        if (System.nanoTime() - lastTickSample > TimeUnit.SECONDS.toNanos(5)) return 40;
+        return ChunkPlacement.penalty(tickMillis, tps);
+    }
     private int port = -1;
     private volatile boolean started;
     private String host;
@@ -237,6 +263,7 @@ public class ServerConnection extends MasterBoundMessageHandler {
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) {
+        pendingClaims.clear();
         java.util.concurrent.CompletableFuture<Void> chunkWritesDrained = ChunkLockManager.releaseAll(this);
         EntitiesLockManager.releaseAll(this);
         EntitiesSubscriptionManager.unsubscribeAll(this);
@@ -419,7 +446,31 @@ public class ServerConnection extends MasterBoundMessageHandler {
 
     @Override
     public void handle(LockChunkMessage message) {
-        LockChunkHandler.handle(this, message);
+        requestChunk(message, ChunkSubscriptionManager.placement);
+    }
+
+    void requestChunk(LockChunkMessage message, ChunkPlacement placement) {
+        if (!placement.enabled()) {
+            LockChunkHandler.handle(this, message);
+            return;
+        }
+        ChunkKey key = new ChunkKey(message.world, message.cx, message.cz);
+        if (pendingClaims.containsKey(key)) return;
+        if (!placement.shouldWait(key, this)) {
+            LockChunkHandler.handle(this, message);
+            return;
+        }
+        // A subscription alone never grants ownership. Give the better peer one tick to request it.
+        pendingClaims.put(key, message);
+        scheduleClaim(() -> {
+            if (pendingClaims.remove(key, message)) LockChunkHandler.handle(this, message);
+        });
+    }
+
+    void scheduleClaim(Runnable claim) {
+        channel.eventLoop().schedule(() -> {
+            if (channel.isActive()) claim.run();
+        }, 50, TimeUnit.MILLISECONDS);
     }
 
     @Override
@@ -524,11 +575,13 @@ public class ServerConnection extends MasterBoundMessageHandler {
 
     @Override
     public void handle(UnlockChunkMessage message) {
+        pendingClaims.remove(new ChunkKey(message.world, message.cx, message.cz));
         UnlockChunkHandler.handle(this, message);
     }
 
     @Override
     public void handle(UnsubscribeChunkMessage message) {
+        pendingClaims.remove(new ChunkKey(message.world, message.cx, message.cz));
         UnsubscribeChunkHandler.handle(this, message);
     }
 
@@ -588,8 +641,19 @@ public class ServerConnection extends MasterBoundMessageHandler {
     }
 
     @Override
+    public void handle(PlayerChunkSampleMessage message) {
+        ChunkKey key = new ChunkKey(message.world, message.cx, message.cz);
+        ChunkSubscriptionManager.placement.sample(key);
+        ChunkSubscriptionManager.considerMigration(key);
+    }
+
+    @Override
     public void handle(WriteTickTimeMessage message) {
         WriteTickTimeHandler.handle(this, message);
+        if (message.tickTime >= 0) {
+            tickMillis = lastTickSample == 0 ? message.tickTime : tickMillis * 0.95 + message.tickTime * 0.05;
+            lastTickSample = System.nanoTime();
+        }
     }
 
     @Override

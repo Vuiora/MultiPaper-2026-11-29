@@ -1,4 +1,18 @@
-# MultiPaper
+# MultiPaper 26.3 RC5
+
+MultiPaper 让多台 Minecraft Java 服务器共同运行同一个世界。每台后端加载附近玩家需要的区块，Master 协调区块归属和世界存档。同一区块可以由多台后端缓存，由其中一台负责每个游戏刻的模拟。
+
+这个分支为性能不同的服务器加入了**区块热度调度**。例如，玩家聚集的主城与附近人少的区域可以由不同后端负责。Master 综合玩家近期停留情况、过去一天的活动趋势、服务器性能等级、TPS 和每刻耗时，从已申请该区块的后端中选择合适的节点。
+
+- **冷热分级**。区块分为冷、温、热三级。独立运行的 Master 每分钟保存一次热度，重启时会计入停机期间的衰减。
+- **在线迁移**。启用后，玩家可以留在原服务器。当前节点保存区块，Master 复核写入结果与候选节点，再移交模拟权限。
+- **按需启用**。默认沿用先到先得的分配方式。管理员可配置各后端的性能等级，并单独开启在线迁移。详见[调度配置](#optional-chunk-activity-scheduling)。
+
+**验证状态**（2026-12-14）　这是面向独立测试世界的开发版本。本机三后端测试验证了冷热区块分配。双后端测试中，两名玩家在线时完成了区块迁移，箱中的 13 颗钻石在交接和集群重启后均可读回。测试期间 Master 也拒绝了其他区块的迟到写入，仍需排查卸载时的保存顺序。跨物理主机高负载场景尚待验证。
+
+本分支沿用项目的 [GPLv3](LICENSE.txt) 和 [Master 模块的 MIT 许可证](MultiPaper-Master/LICENSE.txt)。
+
+## English overview
 
 [![Discord](https://img.shields.io/discord/937309618743427113.svg?color=738ad6&label=Join%20the%20Discord%20server&logo=discord&logoColor=ffffff)](https://discord.gg/dN3WCZkSRV)
 
@@ -26,7 +40,7 @@ MultiPaper architecture:
 - MultiPaper-Master
     - Stores the world files and data
     - Coordinates the servers
-        - Decides who gets to tick the chunk (first in first served basis)
+        - Assigns chunk ticking to the first requester by default, with optional activity and load scheduling
     - Runs as a standalone process
         - For your convenience, it can also run as a BungeeCord or Velocity plugin
 
@@ -214,6 +228,50 @@ If `diff --version` returns the following, it is incompatible and will not work:
 ```
 Apple diff (based on FreeBSD diff)
 ```
+
+### Optional chunk activity scheduling
+
+Added 2026-12-13. Start Master first, then all backends from the same build.
+Place these JVM options before `-jar`. Replace the names with your registered server names.
+
+* Master: `-Dmultipaper.chunkTiers=archive=1,regular=2,compute=3`
+* Each backend: `-Dmultipaper.samplePlayerChunks=true`
+
+For cooperative live migration, also set `-Dmultipaper.liveMigration=true` on Master
+and each participating backend. All features default to off. Upgrade Master before
+enabling either backend flag. Older Masters cannot decode the new messages.
+To roll back, disable both backend flags first, then remove the Master options.
+
+Each sampling backend reports the world and chunk coordinates of each local player
+about once per second. Remote replicas are excluded. Each sample adds one point to
+two counters with half-lives of 60 seconds and 24 hours. The score is the larger
+of the short counter and the long counter divided by 60. Master keeps the 65,536
+most recently sampled chunks across worlds, atomically replacing `chunk-heat.bin`
+every minute and on normal shutdown. Downtime counts toward decay. A corrupt
+checkpoint stops startup. Restore a known good copy or move the file aside to
+restart with empty history. A crash can lose samples since the last checkpoint.
+
+| Score | Activity | Preferred server tier |
+| --- | --- | --- |
+| Below 5 | Cold | 1 |
+| 5 to below 30 | Warm | 2 |
+| 30 or more | Hot | 3 |
+
+Unlisted backends default to tier 2. Each tier of distance costs 10 points.
+Master smooths tick duration with a 5% weight for the latest sample. It adds 4
+points at 35 ms, 15 at 42 ms or below 18 TPS, and 30 at 50 ms or below 16 TPS.
+The highest applicable penalty wins. A previously reporting node with no tick
+sample for five seconds incurs 40 points. Lowest total cost wins, ties use queue order.
+
+On first claim, a better online subscriber gets a 50 ms opportunity to request
+the lock. On release, Master chooses among queued requests. With live migration
+enabled, player samples also trigger reevaluation of occupied chunks. Both peers
+must support migration and subscribe to the chunk. The target must already be
+waiting for ownership and improve cost by more than 4 points. Attempts are spaced
+30 seconds apart while the owner and candidate remain registered. Open block
+containers defer handoff. Master requires an acknowledged region save after
+the request, a matching ticket within 10 seconds, and a fresh queue and write-barrier
+check. The old owner remains queued. No new chunks are force-loaded.
 
 ### Licensing
 

@@ -12,6 +12,9 @@ import puregero.multipaper.mastermessagingprotocol.messages.masterbound.PlayerCo
 import puregero.multipaper.mastermessagingprotocol.messages.masterbound.WriteChunkMessage;
 import puregero.multipaper.mastermessagingprotocol.messages.masterbound.ForceReadChunkMessage;
 import puregero.multipaper.mastermessagingprotocol.messages.masterbound.LockChunkMessage;
+import puregero.multipaper.mastermessagingprotocol.messages.masterbound.PlayerChunkSampleMessage;
+import puregero.multipaper.mastermessagingprotocol.messages.masterbound.CompleteChunkMigrationMessage;
+import puregero.multipaper.mastermessagingprotocol.messages.masterbound.WriteTickTimeMessage;
 import puregero.multipaper.mastermessagingprotocol.messages.masterbound.PingMessage;
 import puregero.multipaper.mastermessagingprotocol.messages.masterbound.SubscribeChunkMessage;
 import puregero.multipaper.mastermessagingprotocol.messages.masterbound.UnlockChunkMessage;
@@ -43,6 +46,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.DeflaterOutputStream;
@@ -867,12 +871,103 @@ class MasterProcessRestartPersistenceTest {
         }
     }
 
+    @Test
+    @Timeout(120)
+    void masterJarAssignsHotAndColdChunksToDifferentWaitingBackends() throws Exception {
+        int port = findFreePort();
+        int proxyPort = findFreePort();
+        while (proxyPort == port) proxyPort = findFreePort();
+        Process master = startMaster(tempDir, port, proxyPort, "slow=1,fast=3");
+        TestServerClient owner = null;
+        TestServerClient slow = null;
+        TestServerClient fast = null;
+        try {
+            awaitListening(master, port);
+            owner = TestServerClient.connect(port, "initial");
+            slow = TestServerClient.connect(port, "slow");
+            fast = TestServerClient.connect(port, "fast");
+            for (int x = 0; x < 2; x++) {
+                owner.send(new SubscribeChunkMessage("world", x, 0));
+                owner.send(new LockChunkMessage("world", x, 0));
+                awaitChunkOwner(owner, x, 0, "initial");
+                // Queue the less suitable backend first and wait for both subscribe and lock replies.
+                for (TestServerClient peer : x == 0 ? List.of(fast, slow) : List.of(slow, fast)) {
+                    peer.send(new SubscribeChunkMessage("world", x, 0));
+                    awaitChunkOwner(peer, x, 0, "initial");
+                    peer.send(new LockChunkMessage("world", x, 0));
+                    awaitChunkOwner(peer, x, 0, "initial");
+                }
+                if (x == 1) {
+                    for (int i = 0; i < 40; i++) owner.send(new PlayerChunkSampleMessage("world", x, 0));
+                }
+                owner.send(new UnlockChunkMessage("world", x, 0));
+                String expected = x == 0 ? "slow" : "fast";
+                awaitChunkOwner(slow, x, 0, expected);
+                awaitChunkOwner(fast, x, 0, expected);
+            }
+        } finally {
+            closeClient(owner);
+            closeClient(slow);
+            closeClient(fast);
+            stopIfRunning(master);
+        }
+    }
+
+    @Test
+    @Timeout(100)
+    void overloadedOwnerMustConfirmCurrentTicketBeforeMigration() throws Exception {
+        int port = findFreePort();
+        int proxy = findFreePort();
+        while (proxy == port) proxy = findFreePort();
+        Process master = startMaster(tempDir, port, proxy, "slow=1,fast=3");
+        TestServerClient fast = null;
+        TestServerClient slow = null;
+        try {
+            awaitListening(master, port);
+            fast = TestServerClient.connect(port, "fast");
+            slow = TestServerClient.connect(port, "slow");
+            for (int i = 0; i < 40; i++) fast.send(new PlayerChunkSampleMessage("world", 3, 7));
+            for (TestServerClient peer : List.of(fast, slow)) {
+                peer.send(new CompleteChunkMigrationMessage("", 0, 0, 0));
+                peer.send(new WriteTickTimeMessage(peer == fast ? 65 : 10, 20));
+                peer.send(new SubscribeChunkMessage("world", 3, 7));
+                if (peer == slow) awaitChunkOwner(peer, 3, 7, "fast");
+                peer.send(new LockChunkMessage("world", 3, 7));
+                awaitChunkOwner(peer, 3, 7, "fast");
+            }
+            fast.send(new PlayerChunkSampleMessage("world", 3, 7));
+            var request = fast.migrations.poll(3, TimeUnit.SECONDS);
+            assertTrue(request != null, "Expected load-driven migration of a hot chunk");
+            fast.chunkOwnerUpdates.clear();
+            fast.send(new CompleteChunkMigrationMessage("world", 3, 7, request.ticket));
+            awaitChunkOwner(fast, 3, 7, "fast");
+            assertAcknowledged(fast.request(new WriteChunkMessage("world", "region", 3, 7, chestChunk(3, 7, 13))),
+                    "migration save");
+            fast.send(new CompleteChunkMigrationMessage("world", 3, 7, request.ticket + 1));
+            awaitChunkOwner(fast, 3, 7, "fast");
+            fast.send(new CompleteChunkMigrationMessage("world", 3, 7, request.ticket));
+            awaitChunkOwner(fast, 3, 7, "slow");
+            awaitChunkOwner(slow, 3, 7, "slow");
+            slow.send(new UnlockChunkMessage("world", 3, 7));
+            awaitChunkOwner(fast, 3, 7, "fast");
+        } finally {
+            closeClient(fast);
+            closeClient(slow);
+            stopIfRunning(master);
+        }
+    }
+
     private static Process startMaster(Path workingDirectory, int masterPort, int proxyPort) throws IOException {
+        return startMaster(workingDirectory, masterPort, proxyPort, "");
+    }
+
+    private static Process startMaster(Path workingDirectory, int masterPort, int proxyPort, String tiers) throws IOException {
         Path jar = Path.of(System.getProperty("user.dir"), "..", "libs", "multipaper-master-3.0.0.jar").normalize().toAbsolutePath();
         assertTrue(jar.toFile().isFile(), "Master JAR not found: " + jar);
         String javaExecutable = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
         String java = Path.of(System.getProperty("java.home"), "bin", javaExecutable).toString();
-        return new ProcessBuilder(java, "-Dlogging.enabled=false", "-jar", jar.toString(), "127.0.0.1:" + masterPort, Integer.toString(proxyPort))
+        return new ProcessBuilder(java, "-Dlogging.enabled=false", "-Dmultipaper.chunkTiers=" + tiers,
+                "-Dmultipaper.liveMigration=" + !tiers.isEmpty(), "-jar", jar.toString(), "127.0.0.1:" + masterPort, Integer.toString(proxyPort))
                 .directory(workingDirectory.toFile())
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
